@@ -1,0 +1,47 @@
+name: PHP 8.3 patch boundary
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/temporary-php83-boundary.yml']
+permissions:
+  contents: read
+concurrency:
+  group: php83-boundary-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  boundary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '8.2.29'
+            allowed: '0'
+          - version: '8.3.0'
+            allowed: '1'
+          - version: '8.3.36'
+            allowed: '1'
+          - version: '8.3.37'
+            allowed: '1'
+    env:
+      VERSION: ${{ matrix.version }}
+      ALLOWED: ${{ matrix.allowed }}
+      SOURCE_SHA: '2e611ece96bcbbbe3691fb2e4ef2e53ca11e8af2'
+    steps:
+      - name: Real PHP patch boundary, generic isolated fixture only
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Review source: $SOURCE_SHA; no private source copied; isolated version predicate only"
+          docker run --rm -e VERSION -e ALLOWED "php:$VERSION-cli" php -r '
+            if (PHP_VERSION !== getenv("VERSION")) exit(2);
+            $expected = getenv("ALLOWED") === "1";
+            $version = version_compare(PHP_VERSION, "8.3.0", ">=");
+            $numeric = PHP_VERSION_ID >= 80300;
+            if ($version !== $expected || $numeric !== $expected) exit(3);
+            foreach (["7.4.33"=>false,"8.2.29"=>false,"8.3.0"=>true,"8.3.20"=>true,"8.3.36"=>true,"8.3.37"=>true] as $v=>$ok) {
+              if (version_compare($v,"8.3.0",">=")!==$ok) exit(4);
+            }
+            printf("PHP %s ID %d: allowed=%s; both predicates PASS\n",PHP_VERSION,PHP_VERSION_ID,$expected?"true":"false");
+          '
