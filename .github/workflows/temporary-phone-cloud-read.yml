@@ -1,0 +1,35 @@
+name: Temporary phone cloud read regression
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/temporary-phone-cloud-read.yml']
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3.37'
+          coverage: none
+      - run: |
+          echo 'source_sha=e40e2047a6d47c2717dddfc93a7a933ad75ee2b7'
+          php -v
+          php -r 'if(PHP_VERSION!=="8.3.37")exit(1);'
+          find .validation/phone-cloud-read -name '*.php' -print0 | xargs -0 -n1 php -l
+          php .validation/phone-cloud-read/tools/test-wechat-cloud-database-read.php
+  access:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          code=$(curl --silent --show-error --max-time 20 --output /dev/null --write-out '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/franz-9527/workers/git/commits/e40e2047a6d47c2717dddfc93a7a933ad75ee2b7")
+          echo "source_sha=e40e2047a6d47c2717dddfc93a7a933ad75ee2b7 private_source_access_http=$code"
+          test "$code" = 200
