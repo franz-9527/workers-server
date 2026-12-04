@@ -24,7 +24,6 @@ jobs:
     env:
       SOURCE_SHA: b00fe8f865e4951bcc3f24631d1877b307662a11
       SQL_SHA256: 0ef8700d45cb0f1270e359f5d4ddd9b688e5d957468f5db927e1696a2fbb38fb
-      MYSQL_CONTAINER: ${{ job.services.mysql.id }}
     steps:
       - name: Verify only the public-safe version-registration SQL bytes and PHP runtime
         shell: bash
@@ -41,6 +40,8 @@ jobs:
           printf '%s  %s\n' "$SQL_SHA256" "$fixture/2.9.2.sql" | sha256sum --strict -c -
           docker run --rm -v "$fixture:/fixture:ro" php:8.3.37-cli php -r 'if(PHP_VERSION!=="8.3.37"||hash_file("sha256","/fixture/2.9.2.sql")!==$argv[1])exit(1);echo PHP_VERSION,PHP_EOL;' "$SQL_SHA256"
       - name: Execute exact SQL twice on isolated MySQL 5.7.44 and compare synthetic schema/data
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
         shell: bash
         run: |
           set -euo pipefail
