@@ -1,0 +1,57 @@
+name: Temporary 2.9.2 version registration isolation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/temporary-version-registration-292.yml']
+permissions:
+  contents: read
+concurrency:
+  group: temporary-version-registration-292
+  cancel-in-progress: true
+jobs:
+  version-registration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:5.7.44
+        env:
+          MYSQL_ROOT_PASSWORD: isolated-fixture-only
+          MYSQL_DATABASE: version_fixture
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pisolated-fixture-only"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      SOURCE_SHA: b00fe8f865e4951bcc3f24631d1877b307662a11
+      SQL_SHA256: 0ef8700d45cb0f1270e359f5d4ddd9b688e5d957468f5db927e1696a2fbb38fb
+      MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+    steps:
+      - name: Verify only the public-safe version-registration SQL bytes and PHP runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Source $SOURCE_SHA; isolated SQL-only check; no private application checkout"
+          fixture="$RUNNER_TEMP/version-fixture"
+          mkdir -p "$fixture"
+          cat > "$fixture/2.9.2.sql" <<'SQL'
+          -- V2.9.2: code-only release; no schema or business data changes.
+          -- The upgrade service records this version in schema_migrations.
+          SELECT 'V2.9.2 code-only release' AS migration_message;
+          SQL
+          printf '%s  %s\n' "$SQL_SHA256" "$fixture/2.9.2.sql" | sha256sum --strict -c -
+          docker run --rm -v "$fixture:/fixture:ro" php:8.3.37-cli php -r 'if(PHP_VERSION!=="8.3.37"||hash_file("sha256","/fixture/2.9.2.sql")!==$argv[1])exit(1);echo PHP_VERSION,PHP_EOL;' "$SQL_SHA256"
+      - name: Execute exact SQL twice on isolated MySQL 5.7.44 and compare synthetic schema/data
+        shell: bash
+        run: |
+          set -euo pipefail
+          db() { docker exec -i -e MYSQL_PWD=isolated-fixture-only "$MYSQL_CONTAINER" mysql -uroot -N -B version_fixture "$@"; }
+          db -e 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
+          db -e "CREATE TABLE fixture (id INT PRIMARY KEY, value_text VARCHAR(32) NOT NULL); INSERT INTO fixture VALUES (1,'unchanged');"
+          before=$(db -e 'SHOW CREATE TABLE fixture; SELECT * FROM fixture ORDER BY id; SHOW TABLES;')
+          for n in 1 2; do
+            db < "$RUNNER_TEMP/version-fixture/2.9.2.sql" | grep -Fx 'V2.9.2 code-only release'
+          done
+          after=$(db -e 'SHOW CREATE TABLE fixture; SELECT * FROM fixture ORDER BY id; SHOW TABLES;')
+          test "$before" = "$after"
+          echo 'PASS: version-registration SQL executes twice; synthetic schema and rows unchanged.'
+          echo 'Scope: SQL-only; not UpgradeService, application integration, migration cutover or full release acceptance.'
