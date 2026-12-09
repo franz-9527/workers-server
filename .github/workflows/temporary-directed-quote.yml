@@ -1,17 +1,18 @@
-name: Temporary directed payment acceptance
-run-name: Directed payment acceptance (a9f6af9)
+name: Temporary directed quote acceptance
+run-name: Directed quote acceptance (a50c44e)
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/temporary-directed-payment.yml']
+    paths: ['.github/workflows/temporary-directed-quote.yml']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: directed-payment-acceptance
+  group: directed-quote-acceptance
   cancel-in-progress: true
 jobs:
-  directed-payment:
+  directed-quote:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
@@ -25,7 +26,7 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pfixture-only"
           --health-interval=5s --health-timeout=3s --health-retries=30
     env:
-      CANDIDATE_SHA: a9f6af9fcfd71c6a46289419859932a373f34a99
+      CANDIDATE_SHA: a50c44e6e6e38838fb2457349d701ea76d44c955
       CHAT_AUTH_TEST_INTEGRATION: '1'
       CHAT_AUTH_TEST_MYSQL_USER_HOST: '%'
       CHAT_INTEGRATION_ADMIN_PASSWORD: fixture-only
@@ -35,7 +36,7 @@ jobs:
         with:
           repository: franz-9527/workers
           token: ${{ secrets.WORKERS_READ_TOKEN }}
-          ref: a9f6af9fcfd71c6a46289419859932a373f34a99
+          ref: a50c44e6e6e38838fb2457349d701ea76d44c955
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
@@ -55,22 +56,22 @@ jobs:
           test "$(php -r 'echo PHP_VERSION;')" = 8.3.37
           docker exec -e MYSQL_PWD=fixture-only "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44'
           go version
-      - name: Run proposal conversion and adjacent real MySQL acceptance tests
+      - name: Run directed quote boundary and adjacent real MySQL acceptance tests
         working-directory: chat
         env:
           CHAT_INTEGRATION_MYSQL_ADDR: 127.0.0.1:${{ job.services.mysql.ports[3306] }}
         run: |
           set -euo pipefail
           export CHAT_AUTH_TEST_PHP="$(command -v php)"
-          log="$RUNNER_TEMP/directed-payment-private.log"
+          log="$RUNNER_TEMP/directed-quote-private.log"
           trap 'rm -f "$log"' EXIT
           set +e
-          go test -json -race -count=1 -timeout=12m ./internal/message -run '^TestMySQL(DirectedBookingAndOfferSettlement|DirectedMeasurementBalanceSettlement|TradeProposalConversionAndPaymentIdentity|TradeTailCurrentReceiptAndPaymentFence)$' >"$log" 2>&1
+          go test -json -race -count=1 -timeout=12m ./internal/message -run '^TestMySQL(DirectedQuoteDistanceAndSupplement|DirectedBookingAndOfferSettlement|DirectedMeasurementBalanceSettlement|TradeProposalConversionAndPaymentIdentity)$' >"$log" 2>&1
           rc=$?
           set -e
           python3 - "$log" "$rc" <<'PY'
           import json,sys
-          expected = {"TestMySQLDirectedBookingAndOfferSettlement","TestMySQLDirectedMeasurementBalanceSettlement","TestMySQLTradeProposalConversionAndPaymentIdentity","TestMySQLTradeTailCurrentReceiptAndPaymentFence"}
+          expected = {"TestMySQLDirectedQuoteDistanceAndSupplement","TestMySQLDirectedBookingAndOfferSettlement","TestMySQLDirectedMeasurementBalanceSettlement","TestMySQLTradeProposalConversionAndPaymentIdentity"}
           results = {}
           diagnostics = set()
           for line in open(sys.argv[1]):
