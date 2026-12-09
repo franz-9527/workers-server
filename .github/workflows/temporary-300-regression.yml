@@ -1,0 +1,1937 @@
+name: 3.0.0 remaining acceptance matrix
+run-name: 3.0.0 remaining acceptance matrix (1c17c7b)
+# Authorized isolated private runner, exact source, no production operations.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/temporary-300-regression.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: temporary-300-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  runtime-reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Pin exact candidate independently of generated runtime gate
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "1c17c7b87bf05c965a0f67c346c9d6784dd94350"
+          test "$(tr -d '\r\n ' < server/VERSION)" = 3.0.0
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Rebuild generated runtime without writes to repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --no-save --package-lock=false --ignore-scripts --prefix "$RUNNER_TEMP/mc-runtime" esbuild@0.25.12 spark-md5@3.0.2
+          export NODE_PATH="$RUNNER_TEMP/mc-runtime/node_modules"
+          "$RUNNER_TEMP/mc-runtime/node_modules/.bin/esbuild" server/assets/chat-testing-client.js --bundle --platform=browser --format=iife --outfile=server/assets/chat-testing-runtime.js
+          node --check server/assets/chat-testing-runtime.js
+          sha256sum server/assets/chat-testing-runtime.js
+          git diff --exit-code -- server/assets/chat-testing-runtime.js
+          test -z "$(git status --porcelain)"
+
+  ct-frontend-preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CANDIDATE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          persist-credentials: false
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify exact candidate and strict conversation frontend contract
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          node tools/test_chat_s12_business_entry.js
+          node --test tools/test_chat_s11.js tools/test_chat_lifecycle_regression.js tools/test_chat_media_picker.js
+          node tools/test_v250_product_template_quick_apply.js
+          node tools/test_v250_order_submit_confirmation_ui.js
+  identity-and-schema:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    services:
+      mysql:
+        image: mysql:5.7.44
+        env:
+          MYSQL_ROOT_PASSWORD: chat-ci-fixture-only
+          MYSQL_ROOT_HOST: '%'
+        ports: ['3306/tcp']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pchat-ci-fixture-only"
+          --health-interval=5s --health-timeout=3s --health-retries=30
+      redis:
+        image: redis:8.10.3
+        ports: ['6379/tcp']
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s --health-timeout=3s --health-retries=20
+    env:
+      CANDIDATE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+      GOTOOLCHAIN: local
+      CHAT_PRIVATE_CI: '1'
+      CHAT_AUTH_TEST_INTEGRATION: '1'
+      CHAT_INTEGRATION: '1'
+      CHAT_INTEGRATION_ADMIN_PASSWORD: chat-ci-fixture-only
+      # Docker port publishing exposes a bridge source address to MySQL.
+      # Only random, temporary fixture users use this host grant.
+      CHAT_AUTH_TEST_MYSQL_USER_HOST: '%'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: chat/go.mod
+          cache-dependency-path: chat/go.sum
+      - name: Build exact PHP development target
+        id: php_image
+        run: |
+          set -euo pipefail
+          docker build -t chat-ci-php:8.3.37 - <<'DOCKERFILE'
+          FROM php:8.3.37-cli
+          RUN apt-get update && apt-get install -y --no-install-recommends libpng-dev libjpeg-dev libfreetype6-dev libwebp-dev libonig-dev libsqlite3-dev libxml2-dev libcurl4-openssl-dev && rm -rf /var/lib/apt/lists/*
+          RUN docker-php-ext-configure gd --with-jpeg --with-freetype --with-webp && docker-php-ext-install -j2 gd pdo_mysql && yes '' | pecl install redis && docker-php-ext-enable redis
+          RUN php -r 'if(PHP_VERSION!=="8.3.37") exit(1); foreach(["pdo_mysql","pdo_sqlite","mbstring","curl","openssl","fileinfo","gd","simplexml","ctype","sodium","redis"] as $e) if(!extension_loaded($e)){fwrite(STDERR,"Missing ".$e."\n");exit(1);} if(empty(gd_info()["WebP Support"])||!function_exists("imagecreatefromwebp")||!function_exists("imagewebp")){fwrite(STDERR,"Missing GD WebP read/write\n");exit(1);} echo PHP_VERSION."\n";'
+          DOCKERFILE
+      - name: Verify source revision
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - name: Exact Redis 8.10.3 and password-protected fixture
+        id: redis_fixture
+        if: ${{ !cancelled() }}
+        env:
+          REDIS_SERVICE_ID: ${{ job.services.redis.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(docker exec "$REDIS_SERVICE_ID" redis-cli --raw INFO server | tr -d '\r' | sed -n 's/^redis_version://p')"
+          test "$version" = "8.10.3"
+          echo "Redis $version verified"
+          fixture="chat-redis-auth-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "CHAT_REDIS_AUTH_CONTAINER=$fixture" >> "$GITHUB_ENV"
+          docker run -d --name "$fixture" -p 127.0.0.1::6379 redis:8.10.3 redis-server --requirepass redis-ci-fixture-only >/dev/null
+          for attempt in $(seq 1 30); do
+            if docker exec -e REDISCLI_AUTH=redis-ci-fixture-only "$fixture" redis-cli ping | grep -qx PONG; then break; fi
+            sleep 1
+          done
+          version="$(docker exec -e REDISCLI_AUTH=redis-ci-fixture-only "$fixture" redis-cli --raw INFO server | tr -d '\r' | sed -n 's/^redis_version://p')"
+          test "$version" = "8.10.3"
+          port="$(docker port "$fixture" 6379/tcp | head -n1 | awk -F: '{print $NF}')"
+          echo "CHAT_REDIS_AUTH_TEST_ADDRESS=127.0.0.1:$port" >> "$GITHUB_ENV"
+          echo "CHAT_REDIS_AUTH_TEST_PASSWORD=redis-ci-fixture-only" >> "$GITHUB_ENV"
+      - name: Isolated service endpoints
+        id: endpoints
+        if: ${{ !cancelled() && steps.redis_fixture.outcome == 'success' }}
+        env:
+          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+          CHAT_TEST_MYSQL_PORT: ${{ job.services.mysql.ports['3306'] }}
+          CHAT_TEST_REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec -e MYSQL_PWD="$CHAT_INTEGRATION_ADMIN_PASSWORD" "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
+          echo "CHAT_INTEGRATION_MYSQL_ADDR=127.0.0.1:$CHAT_TEST_MYSQL_PORT" >> "$GITHUB_ENV"
+          echo "CHAT_INTEGRATION_REDIS_ADDR=127.0.0.1:$CHAT_TEST_REDIS_PORT" >> "$GITHUB_ENV"
+          echo "CHAT_AUTH_TEST_REDIS_ADDRESS=127.0.0.1:$CHAT_TEST_REDIS_PORT" >> "$GITHUB_ENV"
+      - name: Start isolated PHP CLI and create host wrapper
+        id: php_ready
+        if: ${{ !cancelled() && steps.php_image.outcome == 'success' && steps.endpoints.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          docker run -d --name chat-ci-php --network host \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" -v /tmp:/tmp \
+            -w "$GITHUB_WORKSPACE" \
+            -e CHAT_AUTH_TEST_INTEGRATION -e CHAT_INTEGRATION -e CHAT_INTEGRATION_MYSQL_ADDR \
+            -e CHAT_INTEGRATION_REDIS_ADDR -e CHAT_INTEGRATION_ADMIN_PASSWORD -e CHAT_AUTH_TEST_MYSQL_USER_HOST \
+            -e CHAT_AUTH_TEST_REDIS_ADDRESS -e CHAT_REDIS_AUTH_TEST_ADDRESS -e CHAT_REDIS_AUTH_TEST_PASSWORD \
+            chat-ci-php:8.3.37 sleep infinity
+          mkdir -p "$RUNNER_TEMP/chat-ci-bin"
+          cat > "$RUNNER_TEMP/chat-ci-bin/php" <<'SH'
+          #!/bin/bash
+          args=()
+          while IFS= read -r -d '' entry; do
+            case "$entry" in CHAT_AUTH_TEST_PHP=*) ;; CHAT_*|V250_DB_*|V250_*_MYSQL_TEST=*|V260_*_MYSQL_TEST=*|PAYMENT_RETIREMENT_MYSQL_TEST=*|ORDINARY_CREATE_MYSQL_TEST=*|MINI_PLATFORM_CREATE_MYSQL_TEST=*|GITHUB_ACTIONS=*|GITHUB_REPOSITORY=*|GITHUB_WORKFLOW=*) args+=(-e "$entry");; esac
+          done < <(env -0)
+          # Child PHP processes run inside this container, not via the host Docker wrapper.
+          exec docker exec -i -u "$(id -u):$(id -g)" -w "$PWD" "${args[@]}" -e CHAT_AUTH_TEST_PHP=/usr/local/bin/php chat-ci-php php "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/chat-ci-bin/php"
+          echo "$RUNNER_TEMP/chat-ci-bin" >> "$GITHUB_PATH"
+          echo "CHAT_AUTH_TEST_PHP=$RUNNER_TEMP/chat-ci-bin/php" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/chat-ci-bin/php" -r 'if(PHP_VERSION!=="8.3.37")exit(1);echo PHP_VERSION."\n";'
+      - name: Full PHP syntax check
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        run: docker exec -u "$(id -u):$(id -g)" -w "$GITHUB_WORKSPACE" chat-ci-php sh -ec 'find server -name "*.php" -print0 | xargs -0 -n1 php -l'
+      - name: Full PHP architecture gate
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        run: php tools/check-modular-architecture.php
+      - name: Database migration checksums and historical acceptance
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        run: |
+          status=0
+          for script in server/tests/upgrade_manifest_checksums_contract.php server/tests/upgrade_historical_checksum_alias_contract.php server/tests/v260_upgrade_manifest_contract.php; do
+            echo "=== $script ==="
+            php "$script" || status=1
+          done
+          exit "$status"
+      - name: Additional 2.9.8 settings and scheduler logging contracts
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        run: |
+          status=0
+          php tools/test-developer-settings-migration.php || status=1
+          php server/tests/v260_runtime_log_maintenance_contract.php || status=1
+          exit "$status"
+      - name: PHP chat contracts
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        run: |
+          status=0
+          for script in server/tests/v250_async_transaction_regression.php server/tests/chat_text_security_contract.php server/tests/chat_identity_contract.php server/tests/chat_schema_contract.php server/tests/chat_policy_contract.php; do
+            echo "=== $script ==="
+            php "$script" || status=1
+          done
+          php tools/test_chat_ip_region.php || status=1
+          php -n tools/test_chat_ip_region_cache.php || status=1
+          exit "$status"
+      - name: Chat settings, permissions and paused-call regression
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        run: |
+          status=0
+          php server/tests/chat_settings_safety_contract.php --mysql || status=1
+          for script in server/tests/chat_call_enablement_contract.php server/tests/chat_storage_contract.php server/tests/chat_relationship_contract.php server/tests/chat_reminder_contract.php; do
+            echo "=== $script ==="
+            php "$script" || status=1
+          done
+          exit "$status"
+      - name: PHP participant authorization and relationship MySQL regression
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        run: |
+          status=0
+          php server/tests/chat_participant_contract.php --mysql || status=1
+          php server/tests/chat_avatar_contract.php || status=1
+          php server/tests/chat_relationship_mysql_contract.php || status=1
+          exit "$status"
+      - name: Real MySQL scheduler backoff and maintenance regression
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        env:
+          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+          V260_SCHEDULER_TASK_BACKOFF_MYSQL_TEST: '1'
+          V250_DB_NAME: worker_test
+          V250_DB_HOST: 127.0.0.1
+          V250_DB_USER: root
+          V250_DB_PASSWORD: chat-ci-fixture-only
+          V250_DB_PORT: ${{ job.services.mysql.ports['3306'] }}
+        run: |
+          set -euo pipefail
+          docker exec -e MYSQL_PWD="$CHAT_INTEGRATION_ADMIN_PASSWORD" "$MYSQL_SERVICE_ID" mysql -uroot -e 'CREATE DATABASE IF NOT EXISTS worker_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci'
+          php server/tests/v260_scheduler_task_backoff_mysql.php
+      - uses: actions/setup-node@v4
+        if: ${{ !cancelled() }}
+        with:
+          node-version: '22'
+      - name: Candidate payment, refund and current-read regressions
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          for script in tools/test-payment-creation-migration.php tools/test-payment-status-migration.php tools/test-wallet-recharge-lifecycle.php tools/test-order-finalize-media-current-read.php server/tests/v250_order_draft_closure_regression.php; do
+            echo "=== $script ==="
+            php "$script"
+          done
+      - name: Order, workbench and review contracts
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        run: |
+          status=0
+          for script in \
+            server/tests/v250_admin_platform_income_native_regression.php \
+            server/tests/v250_admin_workbench_operations_regression.php \
+            server/tests/v250_admin_workbench_read_model_regression.php \
+            server/tests/v250_admin_workbench_read_split_regression.php \
+            server/tests/v250_dispute_negotiation_regression.php \
+            server/tests/v250_measurement_hold_extension_regression.php \
+            server/tests/v250_order_cancellation_regression.php \
+            server/tests/v250_order_cancellation_risk_regression.php \
+            server/tests/v250_order_center_keyword_regression.php \
+            server/tests/v250_order_closure_regression.php \
+            server/tests/v250_order_detail_owner_actions.php \
+            server/tests/v250_order_draft_closure_regression.php \
+            server/tests/v250_order_run_empty_self_resolution.php \
+            server/tests/v250_platform_income_confirmation_regression.php \
+            server/tests/v250_platform_measurement_pricing_review_regression.php \
+            server/tests/v250_platform_measurement_share_regression.php \
+            server/tests/v250_public_demo_detail_boundary_regression.php \
+            server/tests/v250_repair_intervention_regression.php \
+            server/tests/review_directory_contract.php \
+            server/tests/v250_agreed_refund_execution_regression.php \
+            server/tests/v250_failed_refund_recovery_regression.php \
+            tools/test-wallet-recharge-lifecycle.php \
+            tools/test-wallet-recharge-scheduler-wiring.php \
+          ; do
+            echo "=== $script ==="
+            php "$script" || status=1
+          done
+          exit "$status"
+      - name: Isolated MySQL order and measurement workflows
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        env:
+          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+          V250_DB_NAME: worker_test
+          V250_DB_HOST: 127.0.0.1
+          V250_DB_USER: root
+          V250_DB_PASSWORD: chat-ci-fixture-only
+          V250_DB_PORT: ${{ job.services.mysql.ports['3306'] }}
+          V250_PLATFORM_MYSQL_TEST: '1'
+          ORDINARY_CREATE_MYSQL_TEST: '1'
+          MINI_PLATFORM_CREATE_MYSQL_TEST: '1'
+          V260_AUTO_REVIEW_MYSQL_TEST: '1'
+          V260_MEASUREMENT_ACCEPT_MYSQL_TEST: '1'
+          PAYMENT_RETIREMENT_MYSQL_TEST: '1'
+          V260_REFUND_RETRY_MYSQL_TEST: '1'
+          V260_PLATFORM_BALANCE_RELEASE_MYSQL_TEST: '1'
+        run: |
+          set -euo pipefail
+          docker exec -e MYSQL_PWD="$CHAT_INTEGRATION_ADMIN_PASSWORD" "$MYSQL_SERVICE_ID" mysql -uroot -e 'CREATE DATABASE IF NOT EXISTS worker_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci'
+          # Existing isolated test schemas clone this exact table from worker_test.
+          # Clone exact baseline DDL only; no business records, and FK targets are deliberately absent in this template database.
+          { echo 'SET FOREIGN_KEY_CHECKS=0;'; awk '/^CREATE TABLE (IF NOT EXISTS )?`(notifications|platform_order_refund_reviews|platform_order_manual_receipts)` \(/ {copy=1} copy {print} copy && /;$/ {copy=0}' server/database/database.sql; echo 'SET FOREIGN_KEY_CHECKS=1;'; } | docker exec -i -e MYSQL_PWD="$CHAT_INTEGRATION_ADMIN_PASSWORD" "$MYSQL_SERVICE_ID" mysql -uroot worker_test
+          docker exec -e MYSQL_PWD="$CHAT_INTEGRATION_ADMIN_PASSWORD" "$MYSQL_SERVICE_ID" mysql -uroot -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='worker_test' AND table_name IN ('notifications','platform_order_refund_reviews','platform_order_manual_receipts')" | grep -qx 3
+          status=0
+          for script in \
+            server/tests/v250_ordinary_order_creation_mysql.php \
+            server/tests/v250_mini_platform_order_creation_mysql.php \
+            server/tests/v250_platform_measurement_pricing_review_mysql.php \
+            server/tests/v250_order_cancellation_mysql.php \
+            server/tests/v250_order_closure_mysql.php \
+            server/tests/v260_order_operations_mysql.php \
+            server/tests/v260_order_reuse_discovery_mysql.php \
+            server/tests/v260_auto_review_processor_mysql.php \
+            server/tests/v260_measurement_accept_processor_mysql.php \
+            server/tests/v250_payment_retirement_mysql.php \
+            server/tests/v250_failed_refund_recovery_mysql.php \
+            server/tests/v250_agreed_refund_execution_mysql.php \
+            server/tests/v250_approved_order_refund_lock_mysql.php \
+            server/tests/v250_approved_order_refund_retry_mysql.php \
+            server/tests/v250_platform_payment_mysql.php \
+            server/tests/v250_refund_execution_boundary_mysql.php \
+            server/tests/v250_platform_balance_release_mysql.php \
+            server/tests/v260_approved_refund_retry_processor_mysql.php \
+            server/tests/v260_platform_balance_release_mysql.php \
+            server/tests/v250_order_cancellation_web_review_mysql.php \
+            server/tests/v250_order_cancellation_risk_mysql.php \
+            server/tests/v250_repair_intervention_mysql.php \
+            server/tests/v250_order_run_empty_self_resolution_mysql.php \
+            server/tests/v250_measurement_hold_extension_mysql.php \
+            server/tests/v250_admin_dispute_resolution_mysql.php \
+            server/tests/v250_platform_refund_review_mysql.php \
+          ; do
+            echo "=== $script ==="
+            php "$script" || status=1
+          done
+          exit "$status"
+      - name: Native simulation and frontend paired contract
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        env:
+          MYSQL_PORT: ${{ job.services.mysql.ports['3306'] }}
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/chat-simulation-${GITHUB_RUN_ID}"
+          git worktree add --detach "$fixture" HEAD
+          trap 'git worktree remove --force "$fixture"' EXIT
+          cd "$fixture"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          docker exec -u "$(id -u):$(id -g)" -w "$fixture" -e CHAT_RELEASE_TEST=1 -e MYSQL_PORT -e CHAT_INTEGRATION_ADMIN_PASSWORD chat-ci-php php tools/test_chat_release_simulation.php
+          test -s test-artifacts/native-simulation.json
+          node tools/test_chat_release_frontend.js
+          cd "$GITHUB_WORKSPACE"
+      - name: Go module, build and vet
+        id: go_build
+        if: ${{ !cancelled() && steps.endpoints.outcome == 'success' }}
+        working-directory: chat
+        shell: bash
+        run: |
+          set -euo pipefail
+          go version
+          go mod verify
+          sh build.sh
+          echo "CHAT_INTEGRATION_CHATD_BIN=$PWD/bin/chatd" >> "$GITHUB_ENV"
+          go vet ./...
+      - name: Setup Python for offline media contracts
+        id: media_python
+        if: ${{ !cancelled() && steps.endpoints.outcome == 'success' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Prepare offline media and isolated cross-language fixtures
+        id: full_fixtures
+        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' && steps.media_python.outcome == 'success' }}
+        shell: bash
+        env:
+          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-index --find-links=chat/wheels313 --require-hashes -r chat/wheels313/requirements.lock
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo timeout 360s apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45 update
+            sudo timeout 360s apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45 install -y --no-install-recommends ffmpeg
+          fi
+          python3 --version
+          ffmpeg -version | sed -n '1p'
+          python3 -c 'from PIL import Image; import zxingcpp; print("Offline image dependencies ready")'
+          echo "CHAT_IMAGE_HELPER_TEST=1" >> "$GITHUB_ENV"
+          echo "CHAT_AV_HELPER_TEST=1" >> "$GITHUB_ENV"
+          echo "CHAT_CALLS_MYSQL_ADDR=$CHAT_INTEGRATION_MYSQL_ADDR" >> "$GITHUB_ENV"
+          echo "CHAT_CALLS_MYSQL_PASSWORD=$CHAT_INTEGRATION_ADMIN_PASSWORD" >> "$GITHUB_ENV"
+          echo "CHAT_CALLS_TEST_PHP=$CHAT_AUTH_TEST_PHP" >> "$GITHUB_ENV"
+          echo "CHAT_CALLS_SCHEMA_FILE=$GITHUB_WORKSPACE/server/database/database.sql" >> "$GITHUB_ENV"
+          php server/tests/chat_collaboration_policy_contract.php --emit-fixtures > "$RUNNER_TEMP/chat-s24-fixtures.json"
+          python3 -m json.tool "$RUNNER_TEMP/chat-s24-fixtures.json" >/dev/null
+          echo "CHAT_S24_PHP_FIXTURES=$RUNNER_TEMP/chat-s24-fixtures.json" >> "$GITHUB_ENV"
+          # Both logical environments below are disposable databases in the SAME CI-only MySQL container.
+          docker exec -e MYSQL_PWD="$CHAT_INTEGRATION_ADMIN_PASSWORD" "$MYSQL_SERVICE_ID" mysql -uroot -e 'CREATE DATABASE bixuan_test_media_relay_prod; CREATE DATABASE bixuan_test_media_relay_test;'
+          echo "CHAT_MEDIA_RELAY_PROD_DSN=root:$CHAT_INTEGRATION_ADMIN_PASSWORD@tcp($CHAT_INTEGRATION_MYSQL_ADDR)/bixuan_test_media_relay_prod" >> "$GITHUB_ENV"
+          echo "CHAT_MEDIA_RELAY_TEST_DSN=root:$CHAT_INTEGRATION_ADMIN_PASSWORD@tcp($CHAT_INTEGRATION_MYSQL_ADDR)/bixuan_test_media_relay_test" >> "$GITHUB_ENV"
+          printf '%s\n' '{"schema":1,"instance":"isolated-ci","suite":"S21","environment":"test","provider":"simulated","order":{"workflow":"construction","source":"platform","dispatch":"multi_quote"},"actors":["10202"],"image_counts":[1,9]}' > "$RUNNER_TEMP/chat-test-center.json"
+          echo "CHAT_TEST_CENTER_FIXTURE=$RUNNER_TEMP/chat-test-center.json" >> "$GITHUB_ENV"
+      - name: PHP real MySQL call resource contract
+        if: ${{ !cancelled() && steps.full_fixtures.outcome == 'success' }}
+        run: php server/tests/chat_calls_mysql_contract.php
+      - name: Offline MP3 boundary smoke test
+        if: ${{ !cancelled() && steps.full_fixtures.outcome == 'success' }}
+        working-directory: chat
+        run: |
+          go test -count=1 -v ./internal/avpipeline -run '^TestOfflineMediaHelperRealFormatsAndLimits$'
+      - name: Focused trade cards, media reference and FR30 real MySQL regression
+        if: ${{ !cancelled() && steps.endpoints.outcome == 'success' && steps.php_ready.outcome == 'success' }}
+        working-directory: chat
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -timeout=8m -v ./internal/message -run '^(TestMySQLTradeUnifiedFeeEligibility|TestMySQLTradeCollectionCodeAuthority|TestMySQLTradeTailCurrentReceiptAndPaymentFence|TestMySQLTrustedTradeCardPublication|TestMySQLAutomaticImageContentVerdictAndAuditRecall|TestMySQLAVVideoCloudExpiryKeepsMessagePosterAndFrames|TestMySQLFR30OrderChatSettlementLifecycle)$' | tee "$RUNNER_TEMP/chat-trade-focus.log"
+          for name in TestMySQLTradeUnifiedFeeEligibility TestMySQLTradeCollectionCodeAuthority TestMySQLTradeTailCurrentReceiptAndPaymentFence TestMySQLTrustedTradeCardPublication TestMySQLAutomaticImageContentVerdictAndAuditRecall TestMySQLAVVideoCloudExpiryKeepsMessagePosterAndFrames TestMySQLFR30OrderChatSettlementLifecycle; do
+            grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/chat-trade-focus.log"
+          done
+      - name: Go full race and real MySQL Redis integrations
+        if: ${{ !cancelled() && steps.endpoints.outcome == 'success' && steps.php_ready.outcome == 'success' }}
+        working-directory: chat
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -race -count=1 -timeout=25m -v ./... | tee "$RUNNER_TEMP/chat-go-regression.log"
+          if grep -E -- '--- SKIP: Test(OfflineMediaHelperRealFormatsAndLimits|MySQLPHPCallLifecycleAndConcurrency|OfflineAvatarInspection|OfflineImagePipelineAndBudgets|OfflineQRClassificationMetadataAndNoCloud|OfflineImageOrientationBeforeMetadataRemoval|OfflineSmallMainRetainsPixels|OfflineOversizedMainResizesAndThumbnailIs600|MySQLMediaRelayOnlyStoresLocalTrace|MySQLS21TestCenterInstance|CollaborationPHPWireFixtures)' "$RUNNER_TEMP/chat-go-regression.log"; then
+            echo "Required isolated coverage was skipped"
+            exit 1
+          fi
+      - name: BaoTa full isolated Git and paired-process lifecycle
+        if: ${{ !cancelled() && steps.go_build.outcome == 'success' && steps.php_ready.outcome == 'success' && steps.media_python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 chat/deploy/test-bt-deploy.py "$GITHUB_WORKSPACE" main
+          python3 chat/deploy/test-bt-deploy.py "$GITHUB_WORKSPACE" chat
+      - name: Quote distance and promotion cache contracts
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        run: |
+          php <<'PHP'
+          <?php
+          spl_autoload_register(function($class){$prefix='WorkerAdmin\\';if(str_starts_with($class,$prefix)){ $p='server/app/'.str_replace('\\','/',substr($class,strlen($prefix))).'.php';if(is_file($p))require $p;}});
+          function check($ok,$label){if(!$ok)throw new RuntimeException($label);echo "PASS: $label\n";}
+          $r=new ReflectionClass(WorkerAdmin\Infrastructure\Persistence\DatabaseOrderDetailRepository::class);
+          $instance=$r->newInstanceWithoutConstructor();
+          $method=$r->getMethod('quoteDescriptionView');
+          foreach([['{}',null],['{"quote_distance_km":0}',0.0],['{"quote_distance_km":3.24}',3.2],['{"quote_distance_km":-1}',null],['{"quote_distance_km":99999}',null]] as [$input,$expected]){
+            $result=$method->invoke($instance,'fixture',$input);
+            check($result['quote_distance_km']===$expected&&!array_key_exists('distance_km',$result),'quote snapshot independent of legacy home field '.$input);
+          }
+          $full=file_get_contents('server/app/Infrastructure/Persistence/OrderDetailFullView.php');
+          check(str_contains($full,"'distance_km'=>".'$homeDistanceKm'.",'home_distance_km'=>".'$homeDistanceKm'),'legacy home-distance alias');
+          $r=new ReflectionClass(WorkerAdmin\Infrastructure\External\ToolPromotionMiniProgramCode::class);
+          $provider=$r->newInstance();$image=$r->getMethod('image');
+          $im=imagecreatetruecolor(430,430);ob_start();imagepng($im);$png=ob_get_clean();imagedestroy($im);
+          check($image->invoke($provider,$png)===true,'valid synthetic image');
+          check($image->invoke($provider,'{"errcode":40001}')===false,'provider JSON not accepted as image');
+          check($image->invoke($provider,str_repeat('x',524289))===false,'oversize rejected');
+          try{$provider->generate('arbitrary-page');throw new LogicException('invalid tool accepted');}catch(RuntimeException $e){check(true,'invalid tool rejected before provider request');}
+          PHP
+      - name: ADM static and PHP contracts
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        run: |
+          status=0
+          for script in tools/test-admin-performance-contract.php tools/test-admin-order-migration.php tools/test-admin-finance-migration.php tools/test-admin-worker-migration.php tools/test-admin-user-merchant-credential-migration.php tools/test-admin-review-migration.php tools/test-controller-retirement.php; do
+            echo "=== $script ==="
+            php "$script" || status=1
+          done
+          node --check server/assets/admin.js || status=1
+          exit "$status"
+      - name: FR form designer route contracts
+        if: ${{ !cancelled() && steps.php_ready.outcome == 'success' }}
+        run: |
+          php tools/test-admin-order-form-designer-migration.php
+          php tools/test-form-designer-ui.php
+      - name: Remove isolated password fixture
+        if: always()
+        shell: bash
+        run: |
+          docker rm -f chat-ci-php >/dev/null 2>&1 || true
+          if [ -n "${CHAT_REDIS_AUTH_CONTAINER:-}" ]; then docker rm -f "$CHAT_REDIS_AUTH_CONTAINER" >/dev/null; fi
+
+  production-package-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CANDIDATE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          fetch-depth: 0
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: chat/go.mod
+          cache-dependency-path: chat/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build exact clean Go candidate and paired PHP package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test -z "$(git status --porcelain)"
+          git branch release-base/2.9.7 622bbde605ae13522f20e00f559340c67b2384e4
+          test "$(git show release-base/2.9.7:server/VERSION)" = 2.9.7
+          bash chat/build.sh
+          PACKAGE_INCLUDE_MINI=0 bash tools/package-release.sh release-base/2.9.7 "$RUNNER_TEMP/release-dist"
+          bash chat/deploy/pack-production.sh "$RUNNER_TEMP/release-dist"
+          cd "$RUNNER_TEMP/release-dist"
+          sha256sum -c SHA256SUMS.txt
+          for f in *.zip; do unzip -t "$f" >/dev/null; done
+          grep -Fxq "source_commit=$CANDIDATE_SHA" RELEASE-VERSIONS.txt
+          archive="workers-chat-go-linux-amd64-${CANDIDATE_SHA:0:12}.zip"
+          bash "$GITHUB_WORKSPACE/chat/deploy/check-package-media.sh" "$archive"
+          work="$RUNNER_TEMP/go-package"
+          unzip -q "$archive" -d "$work"
+          cd "$work"
+          sha256sum --strict -c SHA256SUMS.txt
+          test "$(cat SOURCE-COMMIT.txt)" = "$CANDIDATE_SHA"
+          chmod +x payload/chatd
+          payload/chatd version
+          test "$(payload/chatd version | python3 -c 'import json,sys; print(json.load(sys.stdin)["source_revision"])')" = "$CANDIDATE_SHA"
+          for f in deploy/*.sh; do bash -n "$f"; done
+          python3 - <<'PY'
+          import json
+          p='chat.production.example.json'
+          with open(p) as f:
+              config=json.load(f)
+          config['av']['callback_relay']['mode']=''
+          config['av']['callback_relay']['spool']=''
+          with open('base.json','w') as f:
+              json.dump(config,f)
+          PY
+          payload/chatd check-config --config "$work/base.json"
+          echo 'PASS: real Linux Go binary, clean source, matching PHP/Go ZIP and base config without optional capabilities'
+      - name: Validate complete joint upgrade bundle without installing or publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/release-dist"
+          base=2.9.7
+          version="$(git show HEAD:server/VERSION | tr -d '\r\n ')"
+          server="workers-server-upgrade-$base-to-$version.zip"
+          go="workers-chat-go-linux-amd64-${CANDIDATE_SHA:0:12}.zip"
+          bundle="workers-upgrade-$base-to-$version-${CANDIDATE_SHA:0:8}-bundle.zip"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          cp "$dist/$server" "$dist/$go" "$dist/RELEASE-VERSIONS.txt" "$stage/"
+          git show HEAD:chat/deploy/upgrade.sh > "$stage/upgrade.sh"
+          git show HEAD:chat/deploy/bundle-upgrade-agent.py > "$stage/bundle-upgrade-agent.py"
+          git show HEAD:chat/deploy/web-upgrade-dispatch.py > "$stage/web-upgrade-dispatch.py"
+          git show HEAD:server/UPGRADE.md > "$stage/UPGRADE.md"
+          test "$(unzip -p "$stage/$server" SOURCE-COMMIT.txt)" = "$CANDIDATE_SHA"
+          test "$(unzip -p "$stage/$go" SOURCE-COMMIT.txt)" = "$CANDIDATE_SHA"
+          test "$(unzip -p "$stage/$server" VERSION)" = "$(unzip -p "$stage/$go" PHP-VERSION)"
+          bash -n "$stage/upgrade.sh"
+          python3 -c 'import ast,sys;[ast.parse(open(p).read()) for p in sys.argv[1:]]' "$stage/bundle-upgrade-agent.py" "$stage/web-upgrade-dispatch.py"
+          (cd "$stage" && sha256sum "$server" "$go" RELEASE-VERSIONS.txt upgrade.sh bundle-upgrade-agent.py web-upgrade-dispatch.py UPGRADE.md > SHA256SUMS.txt && sha256sum --strict -c SHA256SUMS.txt)
+          (cd "$stage" && zip -q "$dist/$bundle" "$server" "$go" RELEASE-VERSIONS.txt upgrade.sh bundle-upgrade-agent.py web-upgrade-dispatch.py UPGRADE.md SHA256SUMS.txt)
+          unzip -t "$dist/$bundle" >/dev/null
+          python3 chat/deploy/bundle-upgrade-agent.py --validate-package "$dist/$bundle"
+          (cd "$dist" && sha256sum "$go" "$bundle" >> SHA256SUMS.txt && sha256sum --strict -c SHA256SUMS.txt)
+          shopt -s nullglob
+          mini=("$dist"/workers-miniapp-*.zip)
+          test "${#mini[@]}" = 0
+          ! grep -Fq 'workers-miniapp-' "$dist/SHA256SUMS.txt"
+          echo 'PASS: complete PHP+Go upgrade bundle format and checksum validation (no publication)'
+      - name: Retain validated isolated package artifacts
+        if: false # Private source-derived artifacts must not be published from the public test repository.
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-joint-round2
+          path: ${{ runner.temp }}/release-dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  historical-upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - base: '2.9.5'
+            sha: afe670f8b1e38cf720b55108662342cae306a45a
+          - base: '2.9.6'
+            sha: 5a87a9c0e93e8555c817ac136fabd180b884f657
+          - base: '2.9.7'
+            sha: 622bbde605ae13522f20e00f559340c67b2384e4
+          - base: '2.9.8'
+            sha: 4a81df9fbf753587a9139714fcc390b56cdc9e7a
+          - base: '2.9.9'
+            sha: bf05a7f05044c22b76824039dccf0f3874b620e8
+    env:
+      CANDIDATE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+      SOURCE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+      BASE_SHA: ${{ matrix.sha }}
+      BASE_VERSION: ${{ matrix.base }}
+      TARGET_VERSION: '3.0.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build exact PHP 8.3.37 fixture runtime
+        run: |
+          docker build -t joint-php:8.3.37 - <<'DOCKERFILE'
+          FROM php:8.3.37-cli
+          RUN apt-get update && apt-get install -y --no-install-recommends libpng-dev libjpeg62-turbo-dev libwebp-dev libfreetype6-dev && docker-php-ext-configure gd --with-jpeg --with-webp --with-freetype && docker-php-ext-install -j2 gd pdo_mysql && rm -rf /var/lib/apt/lists/*
+          RUN php -r 'exit(PHP_VERSION === "8.3.37" && extension_loaded("pdo_mysql") && extension_loaded("gd") ? 0 : 2);'
+          DOCKERFILE
+          mkdir -p "$RUNNER_TEMP/joint-php-bin"
+          cat > "$RUNNER_TEMP/joint-php-bin/php" <<'SH'
+          #!/bin/bash
+          exec docker run --rm -i --network host --user "$(id -u):$(id -g)" -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" -w "$PWD" joint-php:8.3.37 php "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/joint-php-bin/php"
+          echo "$RUNNER_TEMP/joint-php-bin" >> "$GITHUB_PATH"
+      - name: Build actual historical PHP upgrade archive
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git show "$BASE_SHA:server/VERSION" | tr -d '\r\n ')" = "$BASE_VERSION"
+          test "$(tr -d '\r\n ' < server/VERSION)" = "$TARGET_VERSION"
+          test "$(php -r 'echo PHP_VERSION;')" = 8.3.37
+          git merge-base --is-ancestor "$BASE_SHA" HEAD
+          git branch "release-base/$BASE_VERSION" "$BASE_SHA"
+          PACKAGE_INCLUDE_MINI=0 bash tools/package-release.sh "release-base/$BASE_VERSION" release-dist
+          archive="release-dist/workers-server-upgrade-$BASE_VERSION-to-$TARGET_VERSION.zip"
+          test "$(unzip -p "$archive" SOURCE-COMMIT.txt)" = "$SOURCE_SHA"
+          unzip -t "$archive" >/dev/null
+          (cd release-dist; sha256sum --strict -c SHA256SUMS.txt)
+      - name: Start isolated MySQL 5.7.44
+        run: |
+          set -euo pipefail
+          docker run -d --name joint-mysql -p 127.0.0.1:33306:3306 -e MYSQL_ROOT_PASSWORD=FixtureRoot123 -e MYSQL_DATABASE=joint_fixture -e MYSQL_USER=fixture -e MYSQL_PASSWORD=FixtureDB123 mysql:5.7.44 --log-bin=mysql-bin --server-id=1 --log-bin-trust-function-creators=1
+          version=''
+          for i in $(seq 1 90); do
+            version=$(docker exec joint-mysql mysql --protocol=TCP -h127.0.0.1 -ufixture -pFixtureDB123 -Nse 'SELECT VERSION()' joint_fixture 2>/dev/null || true)
+            if [[ "$version" =~ ^5\.7\.44(-log)?$ ]]; then break; fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' joint-mysql)" != true ]]; then break; fi
+            sleep 2
+          done
+          printf 'Actual MySQL version: %s\n' "$version"
+          if [[ ! "$version" =~ ^5\.7\.44(-log)?$ ]]; then
+            docker logs --tail 100 joint-mysql
+            docker exec joint-mysql mysql --protocol=TCP -h127.0.0.1 -ufixture -pFixtureDB123 -Nse 'SELECT VERSION()' joint_fixture || true
+            exit 1
+          fi
+          docker exec joint-mysql mysql -uroot -pFixtureRoot123 -Nse 'SELECT @@log_bin,@@log_bin_trust_function_creators'
+      - name: Historical baseline and actual migration service
+        run: |
+          set -euo pipefail
+          archive="release-dist/workers-server-upgrade-$BASE_VERSION-to-$TARGET_VERSION.zip"
+          expected_versions=$(python3 -c 'import json,sys; m=json.load(open("server/database/upgrades/manifest.json")); key=lambda v:tuple(map(int,v.split("."))); print(json.dumps(sorted((r["version"] for r in m["upgrades"] if key(sys.argv[1])<key(r["version"])<=key(sys.argv[2])),key=key)))' "$BASE_VERSION" "$TARGET_VERSION")
+          expected=$(jq length <<< "$expected_versions")
+          test "$expected" -gt 0
+          site=$(mktemp -d "$RUNNER_TEMP/joint-site.XXXXXXXX")
+          git archive "$BASE_SHA:server" | tar -xf - -C "$site"
+          if [[ "$BASE_VERSION" == 2.9.9 ]]; then
+            # Unreleased intermediate candidate: correct its install fixture, never accept a broken historical checksum.
+            python3 - "$site" <<'PY'
+          import hashlib, json, pathlib, sys
+          site=pathlib.Path(sys.argv[1])/"database"
+          candidate=pathlib.Path("server/database")
+          digest=lambda b: hashlib.sha256(b).hexdigest()
+          mp=site/"upgrades/manifest.json"
+          m=json.loads(mp.read_text())
+          row=next(x for x in m["upgrades"] if x["version"]=="2.9.9")
+          oldp=site/"upgrades/2.9.9.sql"
+          old=oldp.read_bytes()
+          baseline=site/"database.sql"
+          data=baseline.read_bytes()
+          new=(candidate/"upgrades/2.9.9.sql").read_bytes()
+          current=json.loads((candidate/"upgrades/manifest.json").read_text())
+          assert digest(old)==row["checksum"] and digest(data)==m["install_checksum"]
+          assert digest(new)==next(x["checksum"] for x in current["upgrades"] if x["version"]=="2.9.9")
+          assert data.count(old)==1
+          data=data.replace(old,new,1)
+          oldp.write_bytes(new)
+          baseline.write_bytes(data)
+          row["checksum"]=digest(new)
+          m["install_checksum"]=digest(data)
+          mp.write_text(json.dumps(m,ensure_ascii=False,indent=2)+"\n")
+          print("Corrected unpublished 2.9.9 baseline fixture; original historical release ledger not altered")
+          PY
+          fi
+          php -r '
+            require $argv[1]."/install/Installer.php";
+            $i=new \WallWorkerInstaller($argv[1]);
+            $r=$i->install(["db_host"=>"127.0.0.1","db_port"=>33306,"db_name"=>"joint_fixture","db_username"=>"fixture","db_password"=>"FixtureDB123","site_name"=>"fixture","site_url"=>"https://fixture.invalid","admin_username"=>"fixtureadmin","admin_real_name"=>"Fixture","admin_password"=>"FixtureAdmin123","admin_password_confirmation"=>"FixtureAdmin123"]);
+            echo "Historical installer result ",$r["version"],PHP_EOL;' "$site"
+          # Both historical installers must retain the old ledger; simulate a preexisting UI setting on one path.
+          docker exec joint-mysql mysql -uroot -pFixtureRoot123 -Nse "SELECT checksum_sha256 FROM joint_fixture.schema_migrations WHERE version='2.9.6' AND status='success'" > "$RUNNER_TEMP/prior-296"
+          if [[ "$BASE_VERSION" != 2.9.5 ]]; then
+            grep -Fx '7004cf3e312253466335e72294230941ead4cd380f071f54d1a1cf29fec6fcc4' "$RUNNER_TEMP/prior-296"
+          else
+            test ! -s "$RUNNER_TEMP/prior-296"
+            docker exec joint-mysql mysql -uroot -pFixtureRoot123 -e "ALTER TABLE joint_fixture.form_schema_versions ADD COLUMN ui_config_json LONGTEXT COLLATE utf8mb4_unicode_ci NULL COMMENT '表单版本前端展示配置JSON' AFTER snapshot_json; UPDATE joint_fixture.form_schema_versions SET ui_config_json=JSON_OBJECT('preserved_key','fixture') WHERE id=1;"
+          fi
+          docker exec joint-mysql mysql -uroot -pFixtureRoot123 -Nse "SELECT CONCAT(version,':',checksum_sha256) FROM joint_fixture.schema_migrations WHERE status='success' ORDER BY version" > "$RUNNER_TEMP/prior-ledger"
+          test -s "$RUNNER_TEMP/prior-ledger"
+          # Actual candidate CLI bridge runs against the historical runtime
+          # before any candidate PHP is installed; only fixture root is substituted.
+          bridge=$(sed '1s/^<?php//' server/bin/bundle-upgrade.php | sed "s|/www/wwwroot/worker|$site|g")
+          printf '{}' | php -r "$bridge" -- status | tee "$RUNNER_TEMP/bridge-before.json"
+          jq -e --arg base "$BASE_VERSION" '.version==$base' "$RUNNER_TEMP/bridge-before.json"
+          printf '{}' | php -r "$bridge" -- drain | jq -e '.ok==true'
+          # Inspect only nonsecret estimate and database name, never print credentials.
+          printf '{}' | php -r "$bridge" -- backup_config | jq -e '.database=="joint_fixture" and .estimated_bytes>=0' >/dev/null
+          docker exec -e MYSQL_PWD=FixtureDB123 joint-mysql mysqldump --no-defaults --host=127.0.0.1 --user=fixture --default-character-set=utf8mb4 --single-transaction --quick --skip-lock-tables --hex-blob --triggers --no-tablespaces --set-gtid-purged=OFF --databases joint_fixture | gzip > /tmp/joint-backup.sql.gz
+          gzip -t /tmp/joint-backup.sql.gz
+          unzip -qo "$archive" -d "$site"
+          # Expose preflight failures from the disposable fixture without changing its data.
+          php -r 'require $argv[1]."/bootstrap.php"; require_once $argv[1]."/app/Services/UpgradeService.php"; $s=new \WorkerAdmin\Services\UpgradeService(db()->pdo(),$argv[1]); $p=$s->preflight(); echo json_encode(["ok"=>$p["ok"],"failed"=>array_values(array_filter($p["checks"],fn($v)=>!$v["passed"])),"pending_count"=>$p["status"]["pending_count"],"integrity_errors"=>$p["status"]["integrity_errors"]],JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR),PHP_EOL; exit($p["ok"]?0:1);' "$site"
+          if ! printf '{"backup":"isolated-fixture-backup"}' | php -r "$bridge" -- apply | tee "$RUNNER_TEMP/bridge-apply.json" | jq -e --arg target "$TARGET_VERSION" --argjson count "$expected" --argjson versions "$expected_versions" '.to_version==$target and (.applied|length)==$count and ([.applied[].version]==$versions)'; then
+            docker exec joint-mysql mysql -uroot -pFixtureRoot123 -Nse "SELECT version,status,error_message FROM joint_fixture.schema_migrations WHERE status<>'success'" 2>/dev/null || true
+            find "$site/storage" -type f -iname '*upgrade*log*' -exec tail -n 30 {} \; || true
+            exit 1
+          fi
+          printf '{}' | php -r "$bridge" -- health | jq -e --arg target "$TARGET_VERSION" '.version==$target'
+          printf '{"backup":"isolated-fixture-repeat"}' | php -r "$bridge" -- apply | jq -e '.changed==false'
+          unzip -qo "$archive" -d "$site"
+          printf '{"backup":"isolated-same-version-cover"}' | php -r "$bridge" -- apply | jq -e '.changed==false and (.applied|length)==0'
+          printf '{}' | php -r "$bridge" -- health | jq -e --arg target "$TARGET_VERSION" '.version==$target'
+          docker exec joint-mysql mysql -uroot -pFixtureRoot123 -Nse "SELECT checksum_sha256 FROM joint_fixture.schema_migrations WHERE version='2.9.6' AND status='success'" | grep -Fx '7004cf3e312253466335e72294230941ead4cd380f071f54d1a1cf29fec6fcc4'
+          docker exec joint-mysql mysql -uroot -pFixtureRoot123 -Nse "SELECT DATA_TYPE,IS_NULLABLE,COLLATION_NAME FROM information_schema.columns WHERE table_schema='joint_fixture' AND table_name='form_schema_versions' AND column_name='ui_config_json'" | grep -Fx $'longtext\tYES\tutf8mb4_unicode_ci'
+          if [[ "$BASE_VERSION" == 2.9.5 ]]; then
+            docker exec joint-mysql mysql -uroot -pFixtureRoot123 -Nse "SELECT JSON_UNQUOTE(JSON_EXTRACT(ui_config_json,'$.preserved_key')) FROM joint_fixture.form_schema_versions WHERE id=1" | grep -Fx fixture
+          fi
+          docker exec joint-mysql mysql -uroot -pFixtureRoot123 -Nse "SELECT CONCAT(version,':',checksum_sha256) FROM joint_fixture.schema_migrations WHERE status='success' ORDER BY version" > "$RUNNER_TEMP/after-ledger"
+          comm -23 <(LC_ALL=C sort "$RUNNER_TEMP/prior-ledger") <(LC_ALL=C sort "$RUNNER_TEMP/after-ledger") > "$RUNNER_TEMP/ledger-missing"
+          test ! -s "$RUNNER_TEMP/ledger-missing"
+          docker exec joint-mysql mysql -uroot -pFixtureRoot123 -Nse "SELECT CONCAT(setting_key,'=',setting_value) FROM joint_fixture.system_settings WHERE setting_key IN ('chat.order_proposals_enabled','chat.trade_cards_enabled','chat.trade_sender_ready','chat.trade_media_refs_ready','commission.policy_version') ORDER BY setting_key" > "$RUNNER_TEMP/trade-markers"
+          for marker in chat.order_proposals_enabled=0 chat.trade_cards_enabled=0 chat.trade_sender_ready=0 chat.trade_media_refs_ready=1 commission.policy_version=1; do grep -Fx "$marker" "$RUNNER_TEMP/trade-markers"; done
+          docker exec joint-mysql mysql -uroot -pFixtureRoot123 -e "CREATE USER 'trade_probe'@'%' IDENTIFIED BY 'TradeFixture123'; GRANT SELECT ON joint_fixture.chat_trade_card_intents TO 'trade_probe'@'%'; GRANT SELECT ON joint_fixture.chat_trade_card_publishable TO 'trade_probe'@'%'; GRANT SELECT ON joint_fixture.chat_order_media_refs TO 'trade_probe'@'%';"
+          docker exec -e MYSQL_PWD=TradeFixture123 joint-mysql mysql --protocol=TCP -h127.0.0.1 -utrade_probe joint_fixture -e "SELECT * FROM chat_trade_card_intents LIMIT 0; SELECT * FROM chat_trade_card_publishable LIMIT 0; SELECT * FROM chat_order_media_refs LIMIT 0;"
+          if docker exec -e MYSQL_PWD=TradeFixture123 joint-mysql mysql --protocol=TCP -h127.0.0.1 -utrade_probe joint_fixture -e "SELECT * FROM orders LIMIT 0;"; then echo "Trade probe has unintended orders access"; exit 1; fi
+          echo "Actual terminal bridge, historical migration and same-version cover PASS"
+          docker exec joint-mysql mysql -uroot -pFixtureRoot123 -Nse "SELECT version,status FROM joint_fixture.schema_migrations ORDER BY id" 2>/dev/null | tee /tmp/joint-migrations
+          awk -v target="$TARGET_VERSION" '$1==target && $2=="success"{found=1} END{exit !found}' /tmp/joint-migrations
+          docker run -d --name joint-restore -e MYSQL_ROOT_PASSWORD=FixtureRoot123 mysql:5.7.44
+          for i in $(seq 1 90); do
+            if docker exec joint-restore mysql --protocol=TCP -h127.0.0.1 -uroot -pFixtureRoot123 -Nse 'SELECT 1' >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker exec joint-restore mysql --protocol=TCP -h127.0.0.1 -uroot -pFixtureRoot123 -Nse 'SELECT VERSION()'
+          gzip -dc /tmp/joint-backup.sql.gz | docker exec -i joint-restore mysql -uroot -pFixtureRoot123
+          docker exec joint-restore mysql -uroot -pFixtureRoot123 -Nse "SELECT status FROM joint_fixture.schema_migrations WHERE version='$BASE_VERSION'" 2>/dev/null | grep -Fx success
+          echo "Historical migration, repeat and SQL restore PASS: $BASE_VERSION -> $TARGET_VERSION"
+          # Fresh install separately, never apply historical migrations as a substitute.
+          docker exec joint-mysql mysql -uroot -pFixtureRoot123 -e "CREATE DATABASE fresh_fixture CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; GRANT ALL ON fresh_fixture.* TO 'fixture'@'%';"
+          fresh=$(mktemp -d "$RUNNER_TEMP/fresh-site.XXXXXXXX")
+          git archive "$SOURCE_SHA:server" | tar -xf - -C "$fresh"
+          php -r '
+            require $argv[1]."/install/Installer.php";
+            $i=new \WallWorkerInstaller($argv[1]);
+            $r=$i->install(["db_host"=>"127.0.0.1","db_port"=>33306,"db_name"=>"fresh_fixture","db_username"=>"fixture","db_password"=>"FixtureDB123","site_name"=>"fixture","site_url"=>"https://fixture.invalid","admin_username"=>"fixtureadmin","admin_real_name"=>"Fixture","admin_password"=>"FixtureAdmin123","admin_password_confirmation"=>"FixtureAdmin123"]);
+            if ($r["version"]!==$argv[2]) exit(2);
+            echo "Fresh install PASS ",$r["version"],PHP_EOL;' "$fresh" "$TARGET_VERSION"
+      - name: Cleanup isolated containers
+        if: always()
+        run: |
+          if [[ "${{ job.status }}" == failure ]]; then
+            docker logs --tail 80 joint-mysql 2>/dev/null || true
+            docker logs --tail 80 joint-restore 2>/dev/null || true
+          fi
+          docker rm -f joint-mysql joint-restore 2>/dev/null || true
+
+  user-store-migration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    services:
+      mysql:
+        image: mysql:5.7.44
+        env:
+          MYSQL_ROOT_PASSWORD: auxiliary-ci-fixture-only
+          MYSQL_ROOT_HOST: '%'
+        ports: ['3306/tcp']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pauxiliary-ci-fixture-only"
+          --health-interval=5s --health-timeout=3s --health-retries=30
+    env:
+      CANDIDATE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+      CHAT_PRIVATE_CI: '1'
+      CHAT_AUTH_TEST_INTEGRATION: '1'
+      CHAT_INTEGRATION: '1'
+      CHAT_INTEGRATION_ADMIN_PASSWORD: auxiliary-ci-fixture-only
+      V250_DB_HOST: 127.0.0.1
+      V250_DB_USER: root
+      V250_DB_PASSWORD: auxiliary-ci-fixture-only
+      BOARD_RETIREMENT_MYSQL_TEST: '1'
+      AUXILIARY_RETIREMENT_MYSQL_TEST: '1'
+      ONBOARDING_NOTICE_MYSQL_TEST: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify candidate and MySQL version
+        env:
+          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+          MYSQL_PORT: ${{ job.services.mysql.ports['3306'] }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git rev-parse HEAD
+          docker exec -e MYSQL_PWD="$CHAT_INTEGRATION_ADMIN_PASSWORD" "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
+          echo "V250_DB_PORT=$MYSQL_PORT" >> "$GITHUB_ENV"
+          echo "CHAT_INTEGRATION_MYSQL_ADDR=127.0.0.1:$MYSQL_PORT" >> "$GITHUB_ENV"
+      - name: Exact PHP CLI
+        run: |
+          docker build -t aux-ci-php:8.3.37 - <<'DOCKERFILE'
+          FROM php:8.3.37-cli
+          RUN apt-get update && apt-get install -y --no-install-recommends libpng-dev libjpeg-dev libfreetype6-dev libwebp-dev libonig-dev libsqlite3-dev libxml2-dev libcurl4-openssl-dev && rm -rf /var/lib/apt/lists/*
+          RUN docker-php-ext-configure gd --with-jpeg --with-freetype --with-webp && docker-php-ext-install -j2 gd pdo_mysql && yes '' | pecl install redis && docker-php-ext-enable redis
+          RUN php -r 'if(PHP_VERSION!=="8.3.37")exit(1);foreach(["pdo_mysql","pdo_sqlite","mbstring","curl","openssl","fileinfo","gd","simplexml","ctype","sodium","redis"] as $e)if(!extension_loaded($e))exit(2);echo PHP_VERSION."\n";'
+          DOCKERFILE
+      - name: PHP full syntax and isolated business regressions
+        run: |
+          set -euo pipefail
+          docker run --rm --network host -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/src" -w /src \
+            -e CHAT_PRIVATE_CI -e CHAT_AUTH_TEST_INTEGRATION -e CHAT_INTEGRATION -e CHAT_INTEGRATION_ADMIN_PASSWORD -e CHAT_INTEGRATION_MYSQL_ADDR \
+            -e V250_DB_HOST -e V250_DB_USER -e V250_DB_PASSWORD -e V250_DB_PORT \
+            -e BOARD_RETIREMENT_MYSQL_TEST -e AUXILIARY_RETIREMENT_MYSQL_TEST -e ONBOARDING_NOTICE_MYSQL_TEST \
+            -e GITHUB_ACTIONS -e GITHUB_REPOSITORY -e GITHUB_WORKFLOW \
+            aux-ci-php:8.3.37 bash -c '
+              status=0
+              echo "=== full PHP syntax ==="
+              find server tools -name "*.php" -print0 | xargs -0 -n1 php -l > /tmp/aux-lint.log 2>&1 || { tail -n 50 /tmp/aux-lint.log; status=1; }
+              for script in tools/check-modular-architecture.php tools/test-wechat-cloud-database-read.php tools/test-cloud-user-inventory.php tools/test-identity-worker-module-migration.php tools/test-mini-admin-worker-store-migration.php tools/test-admin-worker-migration.php tools/test-admin-review-migration.php tools/test-board-http-retirement.php tools/test-testing-environment-safety.php server/tests/chat_schema_contract.php server/tests/v250_board_retirement_mysql.php server/tests/v250_auxiliary_retirement_mysql.php server/tests/v260_onboarding_notice_mysql.php; do
+                echo "=== $script ==="
+                php "$script" || status=1
+              done
+              echo "=== migration CLI help ==="
+              php server/bin/cloud_auxiliary_migration.php --help || status=1
+              php server/bin/cloud_user_migration.php --help || status=1
+              php server/bin/cloud_user_inventory.php --help || status=1
+              php server/tests/upgrade_manifest_checksums_contract.php || status=1
+              php server/tests/upgrade_historical_checksum_alias_contract.php || status=1
+              php server/tests/v260_upgrade_manifest_contract.php || status=1
+              exit "$status"
+            '
+
+  contact-and-notification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      mysql:
+        image: mysql:5.7.44
+        env:
+          MYSQL_ROOT_PASSWORD: fixture-only
+          MYSQL_ROOT_HOST: '%'
+        ports: ['3306/tcp']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pfixture-only"
+          --health-interval=5s --health-timeout=3s --health-retries=30
+    env:
+      CANDIDATE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+      CHAT_PRIVATE_CI: '1'
+      CHAT_AUTH_TEST_INTEGRATION: '1'
+      CHAT_INTEGRATION: '1'
+      CHAT_INTEGRATION_ADMIN_PASSWORD: fixture-only
+      V250_DB_HOST: 127.0.0.1
+      V250_DB_USER: root
+      V250_DB_PASSWORD: fixture-only
+      BOARD_RETIREMENT_MYSQL_TEST: '1'
+      AUXILIARY_RETIREMENT_MYSQL_TEST: '1'
+      ONBOARDING_NOTICE_MYSQL_TEST: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify candidate and MySQL version
+        env:
+          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+          MYSQL_PORT: ${{ job.services.mysql.ports['3306'] }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git rev-parse HEAD
+          docker exec -e MYSQL_PWD="$CHAT_INTEGRATION_ADMIN_PASSWORD" "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
+          echo "V250_DB_PORT=$MYSQL_PORT" >> "$GITHUB_ENV"
+          echo "CHAT_INTEGRATION_MYSQL_ADDR=127.0.0.1:$MYSQL_PORT" >> "$GITHUB_ENV"
+      - name: Exact PHP CLI
+        run: |
+          docker build -t aux-ci-php:8.3.37 - <<'DOCKERFILE'
+          FROM php:8.3.37-cli
+          RUN apt-get update && apt-get install -y --no-install-recommends libpng-dev libjpeg-dev libfreetype6-dev libwebp-dev libonig-dev libsqlite3-dev libxml2-dev libcurl4-openssl-dev && rm -rf /var/lib/apt/lists/*
+          RUN docker-php-ext-configure gd --with-jpeg --with-freetype --with-webp && docker-php-ext-install -j2 gd pdo_mysql && yes '' | pecl install redis && docker-php-ext-enable redis
+          RUN php -r 'if(PHP_VERSION!=="8.3.37")exit(1);foreach(["pdo_mysql","pdo_sqlite","mbstring","curl","openssl","fileinfo","gd","simplexml","ctype","sodium","redis"] as $e)if(!extension_loaded($e))exit(2);echo PHP_VERSION."\n";'
+          DOCKERFILE
+      - name: Supplementary membership, store, SMS and messaging regressions
+        env:
+          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          docker exec -e MYSQL_PWD="$CHAT_INTEGRATION_ADMIN_PASSWORD" "$MYSQL_SERVICE_ID" mysql -uroot -e 'CREATE DATABASE IF NOT EXISTS worker_test'
+          docker run --rm --network host -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/src" -w /src \
+            -e CHAT_PRIVATE_CI -e CHAT_INTEGRATION_ADMIN_PASSWORD -e CHAT_SMS_MYSQL_ADDR="127.0.0.1:$V250_DB_PORT" \
+            -e V250_DB_HOST -e V250_DB_USER -e V250_DB_PASSWORD -e V250_DB_PORT -e V250_DB_NAME=worker_test \
+            -e MYSQL_PORT="$V250_DB_PORT" -e MESSAGING_MIGRATION_MYSQL_TEST=1 -e V260_PAID_SMS_REPOSITORY_MYSQL_TEST=1 \
+            -e BOARD_RETIREMENT_MYSQL_TEST=1 -e AUXILIARY_RETIREMENT_MYSQL_TEST=1 -e ONBOARDING_NOTICE_MYSQL_TEST=1 -e NOTIFICATION_INBOX_REAL_SCHEMA_TEST=1 -e GITHUB_ACTIONS -e GITHUB_REPOSITORY -e GITHUB_WORKFLOW \
+            aux-ci-php:8.3.37 bash -c '
+              status=0
+              for script in tools/check-modular-architecture.php server/tests/v250_auxiliary_retirement_mysql.php tools/test-admin-user-merchant-credential-migration.php tools/test-store-public-contact.php tools/test-messaging-migration.php tools/test_notification_admin_regression.php tools/test_notification_real_schema.php server/tests/v250_messaging_migration_mysql.php server/tests/v260_paid_sms_receipt_policy.php server/tests/v260_paid_sms_receipt_repository_mysql.php server/tests/chat_sms_mysql_contract.php; do
+                echo "=== $script ==="
+                php "$script" || status=1
+              done
+              exit "$status"
+            '
+      - uses: actions/setup-node@v4
+        if: always()
+        with:
+          node-version: '22'
+      - name: Chat SMS client contracts
+        if: always()
+        run: node tools/test_chat_sms.js
+
+  web-entry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CANDIDATE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+          persist-credentials: false
+      - name: Real PHP endpoint and systemd path with isolated root fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test ! -e /www/wwwroot/worker
+          test ! -e /var/lib/bixuan-upgrade
+          php -v
+          /usr/bin/python3 --version
+          systemctl --version | head -n 1
+          sudo groupadd -f www
+          id www >/dev/null 2>&1 || sudo useradd -g www -M -s /usr/sbin/nologin www
+          sudo /usr/bin/python3 - "$GITHUB_WORKSPACE" <<'PY'
+          import pathlib,sys,os,stat,subprocess,importlib.util,json,hashlib,zipfile,time,shutil,contextlib,types
+          from unittest import mock
+          src=pathlib.Path(sys.argv[1])
+          def module(name,path):
+              spec=importlib.util.spec_from_file_location(name,path)
+              m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
+          d=module("dispatcher",src/"chat/deploy/web-upgrade-dispatch.py")
+          a=module("agent",src/"chat/deploy/bundle-upgrade-agent.py")
+          import pwd,grp
+          d.UID=a.UID=pwd.getpwnam("www").pw_uid
+          d.GID=a.GID=grp.getgrnam("www").gr_gid
+          site=d.SITE; box=d.INBOX; reqdir=box/"requests"
+          assert not site.exists() and not d.CONTROL.exists(), "fixture directories already exist"
+          site.mkdir(parents=True)
+          os.chown(site.parent,d.UID,d.GID);os.chown(site,d.UID,d.GID)
+          for p in (pathlib.Path("/www"),site.parent,site):p.chmod(0o755)
+          def run(*args,**kw):
+              return subprocess.run(list(map(str,args)),check=True,text=True,capture_output=True,**kw).stdout
+          def reject(fn,code):
+              try: fn()
+              except RuntimeError as e: assert str(e)==code,(str(e),code)
+              else: raise AssertionError("accepted "+code)
+          def state():return json.loads((box/"status.json").read_text())
+          def install():
+              with mock.patch.object(d.sys,"stdin",types.SimpleNamespace(isatty=lambda:True)),mock.patch("builtins.input",return_value="ENABLE"):
+                  d.install()
+          install()
+          run("systemctl","is-active","--quiet","bixuan-web-upgrade.path")
+          run("systemd-analyze","verify","/etc/systemd/system/bixuan-web-upgrade.service","/etc/systemd/system/bixuan-web-upgrade.path")
+          run("systemctl","stop","bixuan-web-upgrade.path")
+          assert state()["phase"]=="ready"
+          assert stat.S_IMODE(box.stat().st_mode)==0o750 and stat.S_IMODE(reqdir.stat().st_mode)==0o730
+          assert stat.S_IMODE((box/"dispatch.lock").stat().st_mode)==0o640
+          a.verify_web_binding()
+          print("PASS real systemd unit initialization, file permissions and site identity",flush=True)
+          # Real PHP endpoint; only application's login/DB/CSRF dependencies are fixtures.
+          page=site/"adminapi/upgrade/bundle.php";page.parent.mkdir(parents=True)
+          shutil.copyfile(src/"server/adminapi/upgrade/bundle.php",page);page.chmod(0o644)
+          (site/"VERSION").write_text("2.8.4\n");(site/"SOURCE-COMMIT.txt").write_text("a"*40+"\n")
+          (site/"bootstrap.php").write_text("""<?php
+          $_SESSION=[];
+          function is_installed(){return true;}
+          function auth(){return new class{function check(){return true;}function user(){return ['role'=>getenv('FIX_ROLE')?:'super_admin','id'=>1];}};}
+          function app_config($key){return 'production';}
+          function csrf(){return new class{function token(){return 'fixture-csrf';}function verifyRequest(){if(($_POST['_token']??'')!=='fixture-csrf')throw new RuntimeException('CSRF rejected');}};}
+          function db(){return new class{function pdo(){return $this;}function prepare($sql){return $this;}function execute($v){}function fetchColumn(){return password_hash('fixture-password',PASSWORD_DEFAULT);}};}
+          function e($v){return htmlspecialchars((string)$v,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');}
+          function admin_url($v){return '/admin/';}
+          function redirect($v){exit;}
+          function audit(...$args){}
+          """)
+          def php(method="GET",data=None,role="super_admin"):
+              code='$_SERVER["REQUEST_METHOD"]=$argv[1];$_POST=json_decode($argv[2],true);require $argv[3];'
+              return run("/usr/sbin/runuser","-u","www","--","env","FIX_ROLE="+role,"/usr/bin/php","-r",code,method,json.dumps(data or {}),page)
+          rev="b"*40
+          name="workers-upgrade-2.7.6-to-2.8.4-"+rev[:8]+"-bundle.zip"
+          archive=box/name;manifest=box/"SHA256SUMS.txt"
+          def stage(mode="success"):
+              for p in box.iterdir():
+                  if d.PACKAGE.fullmatch(p.name) or p.name=="SHA256SUMS.txt":
+                      p.unlink()
+              fake="""import sys,json,pathlib,zipfile,os
+          control=pathlib.Path('/var/lib/bixuan-upgrade')
+          with zipfile.ZipFile(sys.argv[2]) as z: rev=dict(x.split('=',1) for x in z.read('RELEASE-VERSIONS.txt').decode().splitlines())['source_commit']
+          mode=%r
+          if mode=='fail': sys.exit(2)
+          (control/'journal.json').write_text(json.dumps({'revision':rev,'digest':sys.argv[3],'phase':'success'}))
+          if mode=='mutate':
+              p=pathlib.Path('/www/wwwroot/worker/.upgrade-inbox')/pathlib.Path(sys.argv[2]).name
+              with p.open('ab') as f:f.write(b'new-root-upload')
+          sys.exit(3 if mode=='pending' else 0)
+          """%mode
+              with zipfile.ZipFile(archive,"w") as z:
+                  z.writestr("bundle-upgrade-agent.py",fake)
+                  z.write(src/"chat/deploy/web-upgrade-dispatch.py","web-upgrade-dispatch.py")
+                  z.writestr("RELEASE-VERSIONS.txt","source_commit="+rev+"\n")
+                  for n in ("SHA256SUMS.txt","upgrade.sh","UPGRADE.md","php.zip","go.zip"):z.writestr(n,"fixture")
+              digest=hashlib.sha256(archive.read_bytes()).hexdigest()
+              manifest.write_text(digest+"  "+name+"\n")
+              for p in (archive,manifest):os.chown(p,0,d.GID);p.chmod(0o640)
+              return digest
+          def payload(digest):
+              return {"_token":"fixture-csrf","file":name,"digest":digest,"backup_confirmed":"1","admin_password":"fixture-password"}
+          def direct(digest,**extra):
+              v={"request_id":"a"*32,"file":name,"digest":digest};v.update(extra)
+              run("/usr/sbin/runuser","-u","www","--","/usr/bin/python3","-c","import pathlib,sys,os;os.umask(0o077);pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",reqdir/"submit.json",json.dumps(v))
+          def queued():return (reqdir/"submit.json").exists()
+          def dispatch():
+              rc=d.dispatch();assert not queued();return rc
+          digest=stage()
+          assert name in php() and "确认执行联合升级" in php()
+          assert "仅正式站超级管理员可操作" in php(role="viewer")
+          assert "CSRF rejected" in php("POST",dict(payload(digest),_token="wrong")) and not queued()
+          assert "密码验证失败" in php("POST",dict(payload(digest),admin_password="wrong")) and not queued()
+          assert "确认宝塔独立备份" in php("POST",dict(payload(digest),backup_confirmed="0")) and not queued()
+          assert "候选已变化" in php("POST",dict(payload(digest),digest="0"*64)) and not queued()
+          with d.inbox() as (fd,requests,binding):
+              with d.visible_lock(fd):
+                  assert "确认执行联合升级" not in php()
+          php("POST",payload(digest));assert queued()
+          first=(reqdir/"submit.json").read_bytes()
+          php("POST",payload(digest));assert (reqdir/"submit.json").read_bytes()==first
+          assert dispatch()==0 and state()["state"]=="success" and state()["phase"]=="complete"
+          assert not archive.exists() and not manifest.exists()
+          print("PASS actual PHP GET/role/CSRF/password/backup/digest checks, busy lock, duplicate submission, successful dispatch and cleanup",flush=True)
+          digest=stage();direct("0"*64);assert dispatch()==2 and state()["message"]=="WEB_UPGRADE_EXTERNAL_CHECKSUM_MISMATCH" and archive.exists()
+          digest=stage();os.chown(archive,d.UID,d.GID);direct(digest);assert dispatch()==2 and state()["message"]=="WEB_UPGRADE_FILE_NOT_ROOT_APPROVED"
+          digest=stage();link=box/"fixture-link";os.link(archive,link);direct(digest);assert dispatch()==2 and state()["message"]=="WEB_UPGRADE_FILE_NOT_ROOT_APPROVED";link.unlink()
+          digest=stage();archive.unlink();archive.symlink_to("/etc/passwd");direct(digest);assert dispatch()==2
+          digest=stage();direct(digest,file="../outside.zip");assert dispatch()==2 and state()["message"]=="WEB_UPGRADE_REQUEST_INVALID"
+          run("/usr/sbin/runuser","-u","www","--","mkdir",reqdir/"submit.json")
+          assert dispatch()==2 and state()["state"]=="failed"
+          quarantined=list(reqdir.glob(".claimed-*"));assert len(quarantined)==1 and quarantined[0].is_dir();quarantined[0].rmdir()
+          print("PASS malformed requests, checksum, ownership, hardlink, symlink and traversal rejection",flush=True)
+          digest=stage("pending");direct(digest);assert dispatch()==0 and state()["phase"]=="cleanup_pending" and archive.exists()
+          digest=stage("fail");direct(digest);assert dispatch()==2 and state()["state"]=="failed" and archive.exists()
+          digest=stage("mutate");direct(digest);assert dispatch()==0 and state()["message"]=="WEB_UPGRADE_UPLOAD_CLEANUP_PENDING" and archive.exists() and manifest.exists()
+          print("PASS failure retention, pending health, changed upload preservation",flush=True)
+          # Same inbox transplanted to a new site must fail both dispatch and engine checks.
+          old=site.with_name("worker-old")
+          site.rename(old);site.mkdir();(old/".upgrade-inbox").rename(box)
+          reject(a.verify_web_binding,"WEB_UPGRADE_SITE_IDENTITY_CHANGED")
+          reject(d.dispatch,"WEB_UPGRADE_INBOX_IDENTITY_CHANGED")
+          box.rename(old/".upgrade-inbox");site.rmdir();old.rename(site);a.verify_web_binding()
+          print("PASS site directory replacement rejected by both layers",flush=True)
+          # A stopped Go launcher never asks an interactive question in web mode.
+          a.STATE.mkdir(parents=True);lock=a.STATE/"run.lock";lock.touch();os.chown(lock,d.UID,d.GID);lock.chmod(0o600)
+          with mock.patch.object(a,"check_go_ready",return_value=False),mock.patch.object(a.time,"sleep"),mock.patch("builtins.input",side_effect=AssertionError("unexpected interactive input")):
+              reject(lambda:a.wait_go(rev,lambda:None,web=True),"GO_START_REQUIRED")
+          print("PASS noninteractive Go-start recovery diagnostic",flush=True)
+          # Re-enable actual systemd path unit and verify that a PHP request reaches
+          # the root oneshot without a PHP shell command or a manual dispatch.
+          digest=stage()
+          run("systemctl","reset-failed","bixuan-web-upgrade.service") if subprocess.run(["systemctl","is-failed","--quiet","bixuan-web-upgrade.service"]).returncode==0 else None
+          run("systemctl","start","bixuan-web-upgrade.path")
+          php("POST",payload(digest))
+          for _ in range(60):
+              if state().get("phase")=="complete" and not archive.exists():break
+              time.sleep(1)
+          else:
+              print(run("journalctl","-u","bixuan-web-upgrade.service","-n","80","--no-pager"));raise AssertionError(state())
+          assert state()["state"]=="success"
+          print("PASS real systemd path -> oneshot -> PHP-submitted exact package -> completion (engine stub)",flush=True)
+          run("systemctl","stop","bixuan-web-upgrade.path")
+          print("ALL WEB ENTRY FIXTURES PASS",flush=True)
+          PY
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          sudo systemctl status bixuan-web-upgrade.path bixuan-web-upgrade.service --no-pager || true
+          sudo journalctl -u bixuan-web-upgrade.service -n 100 --no-pager || true
+
+  web-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CANDIDATE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact PHP 8.3.37 isolated web and conflict fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          root="$RUNNER_TEMP/web-fixture"
+          mkdir -p "$root/adminapi/upgrade" "$root/app/Services" "$root/.upgrade-inbox/requests" "$root/storage"
+          cp server/adminapi/upgrade/{bundle,index}.php "$root/adminapi/upgrade/"
+          cp server/VERSION "$root/VERSION"
+          printf '%s\n' "$CANDIDATE_SHA" > "$root/SOURCE-COMMIT.txt"
+          cp server/views/admin/user-phone-conflicts.php "$root/phone-view.php"
+          cat > "$root/bootstrap.php" <<'PHP'
+          <?php
+          namespace WorkerAdmin\Application\Chat {
+            class ChatReleaseSettings { function __construct($db){} function enabled(){return true;} }
+            class ChatRuntimePaths { static function stateDirectory(){return null;} }
+            class ChatGoRuntimeStatus {
+              function __construct($env){}
+              function status($a,$b){
+                file_put_contents('/tmp/fixture-go-calls',"go\n",FILE_APPEND);
+                usleep(1800000);
+                return ['probe_supported'=>true,'process_ready'=>false,'business_ready'=>false,'mysql_state'=>'unknown','redis_state'=>'unknown','running_sha'=>'','business_message'=>'fixture unavailable'];
+              }
+            }
+          }
+          namespace {
+            session_start();
+            function is_installed(){return true;}
+            function auth(){return new class{
+              function check(){return true;}
+              function user(){return ['role'=>($_GET['role']??'super_admin'),'id'=>1];}
+            };}
+            function app_config($key){return ['app.env'=>($_GET['env']??'production'),'app.name'=>'fixture','app.timezone'=>'UTC'][$key]??'';}
+            function csrf(){return new class{
+              function token(){return 'fixture-csrf';}
+              function input(){return '<input type="hidden" name="_token" value="fixture-csrf">';}
+              function verifyRequest(){if(($_POST['_token']??'')!=='fixture-csrf')throw new \RuntimeException('CSRF rejected');}
+            };}
+            function db(){return new class{function pdo(){return $this;}function prepare($sql){return $this;}function execute($v){}function fetchColumn(){return password_hash('fixture-password',PASSWORD_DEFAULT);}};}
+            function e($v){return htmlspecialchars((string)$v,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');}
+            function admin_url($v,$args=[]){return '/fixture-admin?route='.rawurlencode($v).'&'.http_build_query($args);}
+            function app_url($v){return '/'.$v;}
+            function redirect($v){header('Location: '.$v);exit;}
+            function audit(...$args){}
+            function request_id(){return 'fixture-request';}
+            function write_log(...$args){}
+            function json_response($v,$status=200){http_response_code($status);header('Content-Type: application/json');echo json_encode($v,JSON_THROW_ON_ERROR);exit;}
+          }
+          PHP
+          cat > "$root/app/Services/UpgradeService.php" <<'PHP'
+          <?php
+          namespace WorkerAdmin\Services;
+          class UpgradeService {
+            function __construct(...$args){}
+            function preflight(){
+              $ok=($_POST['action']??'')!=='preflight'||!is_file('/tmp/fixture-preflight-fail');
+              return ['ok'=>$ok,'checks'=>[['passed'=>$ok,'name'=>'fixture check','message'=>$ok?'ok':'failed']],'status'=>['current_version'=>'2.9.4','target_version'=>'2.9.6','configured_version'=>'2.9.4','code_version'=>'2.9.6','pending_count'=>2,'configuration_sync_required'=>false,'pending'=>[['name'=>'fixture migration','file'=>'2.9.6.sql','version'=>'2.9.6']]]];
+            }
+            function recentHistory($limit){return [];}
+            function status(){return $this->preflight()['status'];}
+            function applyPending($backup){throw new \RuntimeException('fixture apply failure');}
+          }
+          PHP
+          cat > "$root/phone.php" <<'PHP'
+          <?php
+          require __DIR__.'/bootstrap.php';
+          $pageTitle='手机号冲突核对';
+          $item=['reference'=>'CASE-1','current_state'=>'verified','review_status'=>'pending','public_id'=>'fixture-public','source_rows'=>1,'review_stale'=>false,'history_mobile'=>['138****0001'],'history_lastmobile'=>[],'local_mobile'=>'138****0002','local_lastmobile'=>'','mobile_integrity'=>'valid','lastmobile_integrity'=>'empty','authorized_at'=>'2026-12-05','can_resolve'=>true,'issues'=>['mobile_different'],'peers'=>[],'review_history'=>[],'case_key'=>str_repeat('a',64),'review_token'=>str_repeat('b',64)];
+          $other=array_replace($item,['reference'=>'CASE-2','can_resolve'=>false,'case_key'=>str_repeat('c',64),'review_token'=>str_repeat('d',64)]);
+          $report=['state'=>'ready','reason'=>'LOCAL_PHONE_CONFLICT','current_counts'=>['pending'=>2,'reviewed'=>0,'resolved'=>0],'recorded_counts'=>['pending'=>2,'reviewed'=>0,'resolved'=>0],'total'=>2,'items'=>[$item,$other],'page'=>1,'pages'=>1];
+          echo '<!doctype html><html><head><meta charset="utf-8"></head><body>';
+          require __DIR__.'/phone-view.php';
+          echo '</body></html>';
+          PHP
+          cat > "$root/ping.php" <<'PHP'
+          <?php
+          require __DIR__.'/bootstrap.php';
+          session_write_close();echo 'ok';
+          PHP
+          cat > "$root/go-count.php" <<'PHP'
+          <?php
+          echo is_file('/tmp/fixture-go-calls')?count(file('/tmp/fixture-go-calls')):0;
+          PHP
+          printf '{"state":"success","phase":"complete","file":"workers-upgrade-2.9.4-to-2.9.5-bbbbbbbb-bundle.zip","revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","updated_at":%s}' "$(date +%s)" > "$root/.upgrade-inbox/status.json"
+          touch "$root/.upgrade-inbox/dispatch.lock"
+          sudo chown -R root:33 "$root"
+          sudo chmod 0755 "$root" "$root/adminapi" "$root/adminapi/upgrade" "$root/app" "$root/app/Services"
+          sudo chmod 0750 "$root/.upgrade-inbox"
+          sudo chmod 0730 "$root/.upgrade-inbox/requests"
+          sudo chmod 0640 "$root/.upgrade-inbox/dispatch.lock" "$root/.upgrade-inbox/status.json"
+          sudo chmod 0770 "$root/storage"
+          docker run -d --name pc-web-php --network host -u 33:33 -e PHP_CLI_SERVER_WORKERS=4 -v "$root:/www/wwwroot/worker" -w /www/wwwroot/worker php:8.3.37-cli php -S 127.0.0.1:18765
+          test "$(docker exec pc-web-php php -r 'echo PHP_VERSION;')" = 8.3.37
+          for i in $(seq 1 30); do if curl -fsS http://127.0.0.1:18765/ping.php; then break; fi; sleep 1; done
+          curl -fsS http://127.0.0.1:18765/ping.php | grep -Fx ok
+          npm install --prefix "$RUNNER_TEMP/web-browser" playwright@1.56.1
+          "$RUNNER_TEMP/web-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Actual Chromium WEB-01 through WEB-11 and PC-09 page assertions
+        shell: bash
+        run: |
+          set -euo pipefail
+          export NODE_PATH="$RUNNER_TEMP/web-browser/node_modules"
+          node <<'JS'
+          const {chromium}=require('playwright');
+          const assert=require('node:assert/strict'),cp=require('node:child_process'),crypto=require('node:crypto');
+          const root=process.env.RUNNER_TEMP+'/web-fixture',host='http://127.0.0.1:18765',base=host+'/adminapi/upgrade/',bundle=base+'bundle.php',db=base+'index.php?database=1';
+          function write(file,content){cp.execFileSync('sudo',['tee',file],{input:content,stdio:['pipe','ignore','inherit']});cp.execFileSync('sudo',['chown','root:33',file]);cp.execFileSync('sudo',['chmod','0640',file]);}
+          function status(s,phase){write(root+'/.upgrade-inbox/status.json',JSON.stringify({state:s,phase,file:'workers-upgrade-2.9.4-to-2.9.5-bbbbbbbb-bundle.zip',revision:'b'.repeat(40),updated_at:Math.floor(Date.now()/1000)}));}
+          async function labels(page){
+            assert.deepEqual(await page.locator('label').evaluateAll(xs=>xs.filter(x=>!x.control).map(x=>x.textContent)),[]);
+            assert.deepEqual(await page.evaluate(()=>{let seen=new Set(),dups=[];for(const n of document.querySelectorAll('[id]')){if(seen.has(n.id))dups.push(n.id);seen.add(n.id);}return dups;}),[]);
+          }
+          async function waitText(page,text){await page.getByText(text,{exact:false}).first().waitFor({timeout:25000});}
+          (async()=>{
+            const browser=await chromium.launch({headless:true});
+            try{
+              const context=await browser.newContext({colorScheme:'light'}),page=await context.newPage(),errors=[];
+              page.on('pageerror',e=>errors.push(e.message));page.on('console',m=>{if(m.type()==='error'&&/Content Security Policy|Refused to execute/i.test(m.text()))errors.push(m.text());});
+              const initial=await context.request.get(bundle);assert.equal(initial.status(),200);
+              assert.match(initial.headers()['content-security-policy'],/script-src 'nonce-/);
+              assert(!initial.headers()['content-security-policy'].includes('unsafe-inline'));
+              assert.match(await initial.text(),/本站 PHP 文件版本/);
+              assert.equal((await (await context.request.get(host+'/go-count.php')).text()).trim(),'0','first GET must not run health probe');
+              const start=Date.now(),probe=context.request.get(bundle+'?snapshot=1');
+              await new Promise(r=>setTimeout(r,200));
+              const pingStart=Date.now();assert.equal(await (await context.request.get(host+'/ping.php')).text(),'ok');
+              assert(Date.now()-pingStart<1300,'same-session ping must not wait for health probe');
+              const snapshot=await probe;assert(snapshot.ok());assert(Date.now()-start>=1500);assert.match((await snapshot.json()).html,/Go 当前未就绪/);
+              const redirect=await context.request.get(base+'index.php',{maxRedirects:0});assert.equal(redirect.status(),302);assert.match(redirect.headers().location,/bundle.php/);
+              const name='workers-upgrade-2.9.4-to-2.9.6-aaaaaaaa-bundle.zip',digest=crypto.createHash('sha256').update('fixture-package').digest('hex');
+              write(root+'/.upgrade-inbox/'+name,'fixture-package');write(root+'/.upgrade-inbox/SHA256SUMS.txt',digest+'  '+name+'\n');
+              await page.goto(bundle);await labels(page);
+              await page.locator('#admin-password').fill('fixture-password');await page.locator('[name=backup_confirmed]').check();
+              await waitText(page,'Go 当前未就绪');
+              assert.equal(await page.locator('#admin-password').inputValue(),'fixture-password');assert(await page.locator('[name=backup_confirmed]').isChecked());
+              assert.match(await page.locator('[data-upgrade-region=versions]').innerText(),/2\.9\.6/);
+              const form={_token:'wrong',file:name,digest,backup_confirmed:'1',admin_password:'fixture-password'};
+              let result=await context.request.post(bundle,{form});assert.match(await result.text(),/CSRF rejected/);
+              result=await context.request.post(bundle,{form:{...form,_token:'fixture-csrf',admin_password:'wrong'}});assert.match(await result.text(),/密码验证失败/);
+              result=await context.request.post(bundle,{form:{...form,_token:'fixture-csrf',backup_confirmed:'0'}});assert.match(await result.text(),/确认宝塔独立备份/);
+              result=await context.request.get(bundle+'?role=viewer');assert.equal(result.status(),403);
+              status('running','database');let fail=true;await page.route('**/bundle.php?snapshot=1',r=>fail?r.abort():r.continue());
+              await page.goto(bundle);await waitText(page,'数据库迁移');await waitText(page,'保留最近状态');
+              assert.match(await page.locator('[data-upgrade-region=status]').innerText(),/数据库迁移/);
+              fail=false;status('success','complete');await waitText(page,'Go 当前未就绪');assert.equal(await page.locator('#connection').innerText(),'');
+              status('failed','go_health');await page.goto(bundle);await waitText(page,'升级未完成');
+              await page.goto(db);await labels(page);
+              const reqs=[];page.on('request',r=>{if(r.method()==='POST'&&r.url().includes('index.php'))reqs.push(r);});
+              await page.locator('#backup-reference').fill('fixture-backup');await page.locator('#admin-password').fill('fixture-password');await page.locator('[name=backup_confirmed]').check();
+              await page.locator('#preflight-button').click();await waitText(page,'升级预检已通过');assert.equal(reqs.length,1);assert.equal(await page.locator('#backup-reference').inputValue(),'fixture-backup');
+              cp.execFileSync('docker',['exec','-u','33:33','pc-web-php','touch','/tmp/fixture-preflight-fail']);
+              await page.locator('#preflight-button').click();await waitText(page,'升级预检存在未通过项目');assert(await page.locator('#apply-button').isDisabled());
+              cp.execFileSync('docker',['exec','-u','33:33','pc-web-php','rm','/tmp/fixture-preflight-fail']);
+              await page.locator('#preflight-button').click();await waitText(page,'升级预检已通过');assert(!(await page.locator('#apply-button').isDisabled()));
+              await page.locator('#apply-button').click();await waitText(page,'fixture apply failure');assert(await page.locator('#apply-button').isDisabled());assert.equal(await page.locator('#admin-password').inputValue(),'');
+              await page.emulateMedia({colorScheme:'dark'});await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).colorScheme),'dark');assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+              await page.goto(bundle);await labels(page);assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).colorScheme),'dark');assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+              await page.goto(host+'/phone.php');await labels(page);assert.equal(await page.locator('form select[name=decision]').count(),0);assert.equal(await page.locator('form[method=post]').count(),0);assert.match(await page.locator('body').innerText(),/当前授权自动核验/);assert.match(await page.locator('body').innerText(),/当前授权及本地号码完整性正常/);assert.match(await page.locator('body').innerText(),/138\*\*\*\*0001/);assert.deepEqual(errors,[]);
+              console.log('PASS real PHP pages and Chromium: deferred health, concurrent same-session snapshot, versions, form preservation, reconnection, security, preflight, dark/mobile, labels and conflict rendering');
+            }finally{await browser.close();}
+          })().catch(e=>{console.error(e);process.exitCode=1;});
+          JS
+      - name: Cleanup web fixture
+        if: always()
+        run: |
+          docker logs --tail 40 pc-web-php 2>/dev/null || true
+          docker rm -f pc-web-php 2>/dev/null || true
+
+  admin-real-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      mysql:
+        image: mysql:5.7.44
+        env:
+          MYSQL_ROOT_PASSWORD: adm-ci-fixture-only
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: adm_fixture
+        ports: ['3306/tcp']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -padm-ci-fixture-only"
+          --health-interval=5s --health-timeout=3s --health-retries=30
+      redis:
+        image: redis:8.10.3
+        ports: ['6379/tcp']
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s --health-timeout=3s --health-retries=20
+    env:
+      CANDIDATE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Exact isolated runtime and actual install
+        id: adm_install
+        env:
+          MYSQL_PORT: ${{ job.services.mysql.ports['3306'] }}
+          MYSQL_SERVICE: ${{ job.services.mysql.id }}
+          REDIS_SERVICE: ${{ job.services.redis.id }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          docker exec -e MYSQL_PWD=adm-ci-fixture-only "$MYSQL_SERVICE" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
+          docker exec "$REDIS_SERVICE" redis-cli INFO server | grep 'redis_version:8.10.3'
+          docker build -t adm-ci-php:8.3.37 - <<'DOCKERFILE'
+          FROM php:8.3.37-fpm
+          RUN apt-get update && apt-get install -y --no-install-recommends libpng-dev libjpeg-dev libfreetype6-dev libwebp-dev libonig-dev libsqlite3-dev libxml2-dev libcurl4-openssl-dev && rm -rf /var/lib/apt/lists/*
+          RUN docker-php-ext-configure gd --with-jpeg --with-freetype --with-webp && docker-php-ext-install -j2 gd pdo_mysql && yes '' | pecl install redis && docker-php-ext-enable redis
+          RUN php -r 'if(PHP_VERSION!=="8.3.37")exit(1);echo PHP_VERSION.PHP_EOL;'
+          DOCKERFILE
+          root="$RUNNER_TEMP/adm-site"
+          cp -a server "$root"
+          mkdir -p "$root/storage/private"
+          docker run --rm --network host -v "$root:/site" -e MYSQL_PORT -w /site adm-ci-php:8.3.37 php -r '
+            require "/site/install/Installer.php";
+            $installer=new WallWorkerInstaller("/site");
+            $r=$installer->install(["db_host"=>"127.0.0.1","db_port"=>(int)getenv("MYSQL_PORT"),"db_name"=>"adm_fixture","db_username"=>"root","db_password"=>"adm-ci-fixture-only","site_name"=>"ADM fixture","site_url"=>"http://127.0.0.1:18766","admin_username"=>"admfixture","admin_real_name"=>"Fixture","admin_password"=>"Fixture12345","admin_password_confirmation"=>"Fixture12345"]);
+            if(empty($r["installed"]))throw new RuntimeException("install failed");
+            $p="/site/config/installed.php";$c=require $p;$c["app"]["env"]="testing";$c["security"]["force_https"]=false;file_put_contents($p,"<?php return ".var_export($c,true).";");
+            echo "Actual installer complete".PHP_EOL;'
+          # Local phone authority needs a valid synthetic scope; no external cloud signing key.
+          docker exec -i -e MYSQL_PWD=adm-ci-fixture-only "$MYSQL_SERVICE" mysql -uroot adm_fixture <<'SQL'
+          INSERT INTO system_settings(setting_key,setting_value,value_type,group_name,is_public,description,created_at,updated_at) VALUES
+           ('wechat.cloud_env','adm-fixture-env','string','wechat',0,'fixture',UTC_TIMESTAMP(),UTC_TIMESTAMP()),
+           ('wechat.miniapp_appid','wxadmfixture','string','wechat',0,'fixture',UTC_TIMESTAMP(),UTC_TIMESTAMP()),
+           ('wechat.miniapp_secret','','string','wechat',0,'fixture',UTC_TIMESTAMP(),UTC_TIMESTAMP()),
+           ('wechat.worker_admin_secret','','string','wechat',0,'fixture',UTC_TIMESTAMP(),UTC_TIMESTAMP()),
+           ('demo.data_enabled','0','bool','system',0,'fixture',UTC_TIMESTAMP(),UTC_TIMESTAMP()),
+           ('chat.enabled','0','bool','chat',0,'fixture',UTC_TIMESTAMP(),UTC_TIMESTAMP()),
+           ('adm.fixture.int','37','int','system',0,'fixture',UTC_TIMESTAMP(),UTC_TIMESTAMP()),
+           ('adm.fixture.bool','yes','bool','system',0,'fixture',UTC_TIMESTAMP(),UTC_TIMESTAMP()),
+           ('adm.fixture.json','{"ok":true}','json','system',0,'fixture',UTC_TIMESTAMP(),UTC_TIMESTAMP()),
+           ('adm.fixture.empty','','string','system',0,'fixture',UTC_TIMESTAMP(),UTC_TIMESTAMP()),
+           ('adm.fixture.badjson','!','json','system',0,'fixture',UTC_TIMESTAMP(),UTC_TIMESTAMP())
+          ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value),value_type=VALUES(value_type);
+          SQL
+          docker run --rm --network host -v "$root:/site" -w /site adm-ci-php:8.3.37 php -r 'require "/site/bootstrap.php"; $key="adm.fixture.encrypted";$value=encrypt_private_value("legacy-fixture","system-setting:".$key);if(strpos($value,"enc:v1:")!==0)throw new RuntimeException("encrypted fixture invalid"); db()->execute("INSERT INTO system_settings(setting_key,setting_value,value_type,group_name,is_public,description,created_at,updated_at) VALUES(:key,:value,\x27string\x27,\x27system\x27,0,\x27fixture\x27,UTC_TIMESTAMP(),UTC_TIMESTAMP())",["key"=>$key,"value"=>$value]);'
+          cat > "$root/admin/adm-probe.php" <<'PHP'
+          <?php
+          require dirname(__DIR__).'/bootstrap.php';
+          auth()->requirePermission('settings.manage');
+          header('Cache-Control: private, no-store');
+          $action=$_GET['action']??'settings';
+          if($action==='slow'){
+              admin_release_read_session(false);
+              file_put_contents(base_path('storage/adm-slow.started'),'1');
+              usleep(1800000);
+              echo 'ok';exit;
+          }
+          if($action==='flash'){flash('success','ADM fixture pending');echo 'ok';exit;}
+          if($action==='ping'){admin_release_read_session(false);echo 'ok';exit;}
+          admin_release_read_session(false);
+          admin_prefetch_settings(['adm.fixture.int','adm.fixture.bool','adm.fixture.json','adm.fixture.empty','adm.fixture.badjson','adm.fixture.encrypted','adm.fixture.missing']);
+          json_response(['int'=>setting('adm.fixture.int'),'bool'=>setting('adm.fixture.bool'),'json'=>setting('adm.fixture.json'),'empty'=>setting('adm.fixture.empty','wrong'),'badjson'=>setting('adm.fixture.badjson','fallback'),'encrypted'=>setting('adm.fixture.encrypted'),'missing'=>setting('adm.fixture.missing','fallback')]);
+          PHP
+          sudo chown -R 33:33 "$root"
+          cat > "$RUNNER_TEMP/adm-fpm.conf" <<'FPM'
+          [www]
+          listen = 127.0.0.1:19000
+          FPM
+          cat > "$RUNNER_TEMP/adm-nginx.conf" <<'NGINX'
+          events {}
+          http {
+            include /etc/nginx/mime.types;
+            server {
+              listen 127.0.0.1:18766;
+              root /site;
+              index index.php;
+              location / { try_files $uri $uri/ =404; }
+              location ~* ^/assets/.*\.(css|js|woff2|svg|png)$ { expires 1h; try_files $uri =404; }
+              location ~ ^/(config|storage|database|app)/ { deny all; }
+              location ~ \.php$ {
+                try_files $uri =404;
+                include fastcgi_params;
+                fastcgi_param SCRIPT_FILENAME /site$fastcgi_script_name;
+                fastcgi_pass 127.0.0.1:19000;
+              }
+            }
+          }
+          NGINX
+          docker run -d --name adm-web --network host -v "$root:/site" -v "$RUNNER_TEMP/adm-fpm.conf:/usr/local/etc/php-fpm.d/zzzz-adm.conf:ro" -w /site adm-ci-php:8.3.37 php-fpm -F
+          docker run -d --name adm-nginx --network host -v "$root:/site:ro" -v "$RUNNER_TEMP/adm-nginx.conf:/etc/nginx/nginx.conf:ro" nginx:1.26-alpine
+          docker exec adm-web php -r 'if(PHP_VERSION!=="8.3.37")exit(1);echo PHP_VERSION.PHP_EOL;'
+          for i in $(seq 1 30); do if curl -fsS 'http://127.0.0.1:18766/admin/?route=login' >/dev/null; then break; fi; sleep 1; done
+          curl -fsS 'http://127.0.0.1:18766/admin/?route=login' >/dev/null
+          npm install --prefix "$RUNNER_TEMP/adm-browser" playwright@1.56.1
+          "$RUNNER_TEMP/adm-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Actual login and ADM-01/02/03/05/07/09/10/11/12/13 navigation
+        env:
+          MYSQL_SERVICE: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          export NODE_PATH="$RUNNER_TEMP/adm-browser/node_modules"
+          node <<'JS'
+          const {chromium}=require('playwright'),assert=require('node:assert/strict'),cp=require('node:child_process');
+          const host='http://127.0.0.1:18766',url=r=>host+'/admin/?route='+r;
+          (async()=>{
+            const browser=await chromium.launch({headless:true});
+            try{
+              const context=await browser.newContext({viewport:{width:1280,height:900}}),page=await context.newPage();
+              await context.route('**/*',r=>r.request().url().startsWith(host+'/')?r.continue():r.abort());
+              const errors=[];page.on('pageerror',e=>errors.push(e.message));
+              await page.goto(url('login'));await page.locator('input[name=username]').fill('admfixture');await page.locator('input[name=password]').fill('Fixture12345');await page.locator('form button[type=submit]').click();
+              await page.locator('body[data-admin-shell-key]').waitFor({timeout:30000});
+              const key=await page.locator('body').getAttribute('data-admin-shell-key');
+              assert.match(key,/^[a-f0-9]{64}$/);assert.equal(await page.locator('[data-admin-nav-route=dashboard]').getAttribute('aria-current'),'page');
+              await page.evaluate(()=>{window.admSidebar=document.querySelector('.admin-sidebar');window.admTopbar=document.querySelector('.admin-topbar')});
+              async function menu(r){const start=Date.now();await page.locator('[data-admin-nav-route="'+r+'"]').click();await page.waitForFunction(r=>document.body.dataset.adminShellRoute===r,r);assert(await page.evaluate(()=>window.admSidebar===document.querySelector('.admin-sidebar')&&window.admTopbar===document.querySelector('.admin-topbar')));assert.equal(await page.locator('[data-admin-nav-route="'+r+'"]').getAttribute('aria-current'),'page');console.log('menu',r,'ms',Date.now()-start);}
+              await menu('users');await menu('workers');await page.waitForFunction(()=>['loaded','failed'].includes(document.querySelector('[data-admin-read-fragment]')?.dataset.adminFragmentState));assert.equal(await page.locator('[data-admin-read-fragment]').getAttribute('data-admin-fragment-state'),'loaded');
+              await menu('chat.settings');await page.waitForFunction(()=>['loaded','failed'].includes(document.querySelector('[data-admin-read-fragment]')?.dataset.adminFragmentState));assert.equal(await page.locator('[data-admin-read-fragment]').getAttribute('data-admin-fragment-state'),'loaded');await menu('dashboard');
+              const probe=host+'/admin/adm-probe.php';
+              const sql=statement=>cp.execFileSync('docker',['exec','-e','MYSQL_PWD=adm-ci-fixture-only',process.env.MYSQL_SERVICE,'mysql','-uroot','adm_fixture','-e',statement]);
+              const result=await context.request.get(probe);
+              assert(result.ok(), 'settings probe '+result.status());
+              assert.deepEqual(await result.json(),{int:37,bool:true,json:{ok:true},empty:'',badjson:'fallback',encrypted:'legacy-fixture',missing:'fallback'});
+              sql("UPDATE system_settings SET setting_value='38' WHERE setting_key='adm.fixture.int'");
+              assert.equal((await (await context.request.get(probe)).json()).int,38,'ADM-08 new request reads current setting');
+              const slow=context.request.get(probe+'?action=slow');
+              let started=false;
+              for(let i=0;i<30;i++){try{cp.execFileSync('docker',['exec','adm-web','test','-f','/site/storage/adm-slow.started']);started=true;break;}catch{} await new Promise(r=>setTimeout(r,50))}
+              assert(started,'slow session fixture started');
+              const pingStart=Date.now();assert.equal(await (await context.request.get(probe+'?action=ping')).text(),'ok');assert(Date.now()-pingStart<1300,'ADM-01 same session GET must not wait for slow read');assert.equal(await (await slow).text(),'ok');
+              assert.equal(await (await context.request.get(probe+'?action=flash')).text(),'ok');
+              const noConsume=await context.request.get(url('users'),{headers:{'X-Admin-Shell-Navigation':key}});assert.equal(noConsume.headers()['x-admin-shell-response'],'v1');assert(!JSON.stringify(await noConsume.json()).includes('ADM fixture pending'));
+              assert.match(await (await context.request.get(url('users'))).text(),/ADM fixture pending/);
+              const wrongCsrf=await context.request.post(url('logout'),{form:{_token:'wrong'},maxRedirects:0});assert.equal(wrongCsrf.status(),302);assert((await context.request.get(url('users'))).ok());
+              cp.execFileSync('docker',['exec','adm-web','touch','/site/storage/maintenance.lock']);
+              try{assert.equal((await context.request.get(url('users'),{maxRedirects:0})).status(),503,'ADM-07 maintenance blocks navigation');}finally{cp.execFileSync('docker',['exec','adm-web','rm','/site/storage/maintenance.lock']);}
+              sql("UPDATE system_settings SET setting_value='' WHERE setting_key='wechat.cloud_env'");
+              try{const unavailable=await context.request.get(url('orders'));assert.equal(unavailable.status(),503,'missing local identity scope is not a 404');assert.match(await unavailable.text(),/订单资料暂不可读取|订单关联身份/);}finally{sql("UPDATE system_settings SET setting_value='adm-fixture-env' WHERE setting_key='wechat.cloud_env'");}
+              const direct=await context.request.get(url('workers')+'&fragment=1');assert(direct.ok());assert.match(await direct.text(),/<!doctype html>/i);
+              const fragment=await context.request.get(url('workers')+'&fragment=1',{headers:{'X-Admin-Read-Fragment':'workers-v1'}});assert(fragment.ok());assert.equal(fragment.headers()['x-admin-fragment'],'workers-v1');assert.match(fragment.headers()['cache-control'],/no-store/);
+              const shell=await context.request.get(url('users'),{headers:{'X-Admin-Shell-Navigation':key}});assert(shell.ok());assert.equal(shell.headers()['x-admin-shell-response'],'v1');assert.match(shell.headers()['cache-control'],/no-store/);
+              const cold=await context.request.get(url('users'),{headers:{'X-Admin-Shell-Navigation':'0'.repeat(64)}});assert.match(await cold.text(),/<!doctype html>/i);
+              for(const route of ['orders','orders.proxy-create','payments','wallets','refunds','chat.governance']){const r=await context.request.get(url(route));const body=await r.text();console.log('native route',route,r.status());assert(r.ok(),route+' '+r.status()+' '+(body.match(/<title>(.*?)<\/title>/)?.[1]||''));assert.match(body,/admin-content/,route);if(route==='orders')assert(!body.includes('data-modal="order-create"'));if(route==='orders.proxy-create'){assert.match(body,/id="proxy-order-form"/);assert.match(body,/name="schema_version_id" value="[1-9][0-9]*"/);}}
+              await page.route('**/admin/?route=users',async r=>{if(r.request().headers()['x-admin-shell-navigation'])await new Promise(x=>setTimeout(x,800));try{await r.continue()}catch{}});
+              await page.locator('[data-admin-nav-route=users]').click();await page.locator('[data-admin-nav-route=workers]').click();await page.waitForFunction(()=>document.body.dataset.adminShellRoute==='workers');await page.waitForTimeout(1000);assert.equal(await page.locator('body').getAttribute('data-admin-shell-route'),'workers');
+              await page.unroute('**/admin/?route=users');
+              await page.goBack();await page.waitForURL(url('dashboard'));await page.waitForFunction(()=>document.body.dataset.adminShellRoute==='dashboard');assert.equal(await page.locator('[data-admin-nav-route=dashboard]').getAttribute('aria-current'),'page');
+              await page.setViewportSize({width:390,height:844});await page.emulateMedia({colorScheme:'dark'});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+              // An independent context without route interception verifies real nginx caching.
+              const cacheContext=await browser.newContext(),cachePage=await cacheContext.newPage();
+              await cachePage.goto(url('login'));
+              const css=await cachePage.locator('link[href*="admin.css"]').first().getAttribute('href');
+              const assetResponse=await cacheContext.request.get(new URL(css,host).href);assert.match(assetResponse.headers()['cache-control'],/max-age=3600/);
+              await cachePage.goto(url('login'));assert(await cachePage.evaluate(()=>performance.getEntriesByType('resource').some(r=>r.name.includes('admin.css')&&r.transferSize===0)),'ADM-10 cached versioned stylesheet');
+              await cacheContext.close();
+              const anon=await browser.newContext();const denied=await anon.request.get(url('users'),{headers:{'X-Admin-Shell-Navigation':key},maxRedirects:0});assert.equal(denied.status(),302);await anon.close();
+              cp.execFileSync('docker',['exec','-e','MYSQL_PWD=adm-ci-fixture-only',process.env.MYSQL_SERVICE,'mysql','-uroot','adm_fixture','-e',"UPDATE admin_users SET role='viewer' WHERE username='admfixture'"]);
+              const after=await context.request.get(url('users'),{headers:{'X-Admin-Shell-Navigation':key}});assert(after.ok());assert.match(await after.text(),/<!doctype html>/i);const noWorker=await context.request.get(url('workers'),{maxRedirects:0});assert.equal(noWorker.status(),403);
+              assert.deepEqual(errors,[]);console.log('Actual installed admin navigation, auth, permission change and read routes PASS');
+            }finally{await browser.close()}
+          })().catch(e=>{console.error(e);process.exitCode=1});
+          JS
+      - name: ADM residual real browser navigation, scroll and resource cache
+        if: ${{ !cancelled() && steps.adm_install.outcome == 'success' }}
+        env:
+          MYSQL_SERVICE: ${{ job.services.mysql.id }}
+          ADM_BROWSER_TEST: '1'
+          ADM_BROWSER_BASE_URL: http://127.0.0.1:18766
+          ADM_BROWSER_PASSWORD: Fixture12345
+        run: |
+          set -euo pipefail
+          docker exec -e MYSQL_PWD=adm-ci-fixture-only "$MYSQL_SERVICE" mysql -uroot adm_fixture -e "UPDATE admin_users SET role='super_admin' WHERE username='admfixture'"
+          export NODE_PATH="$RUNNER_TEMP/adm-browser/node_modules"
+          node --check tools/test-admin-navigation-browser.js
+          node tools/test-admin-navigation-browser.js
+      - name: Local fixture logs and cleanup
+        if: always()
+        run: |
+          docker logs --tail 100 adm-web || true
+          docker logs --tail 60 adm-nginx || true
+          docker exec adm-web sh -c 'tail -n 30 /site/storage/logs/admin-order-error.log 2>/dev/null || true' || true
+          docker rm -f adm-web adm-nginx 2>/dev/null || true
+
+  mini-program-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CANDIDATE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          persist-credentials: false
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify revision and JavaScript syntax
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git rev-parse HEAD
+          node --version
+          find miniprogram -name '*.js' -print0 | xargs -0 -n1 node --check
+      - name: Mini-program package ownership and resource gates
+        if: ${{ !cancelled() }}
+        run: |
+          npm install --no-save --package-lock=false --ignore-scripts --prefix "$RUNNER_TEMP/mini-js-audit" acorn@8.15.0
+          export NODE_PATH="$RUNNER_TEMP/mini-js-audit/node_modules"
+          node -p "require('acorn').version"
+          status=0
+          node tools/check-miniprogram-main-js-ownership.js --self-test || status=1
+          for script in tools/check-miniprogram-main-js-ownership.js tools/check-miniprogram-package-boundaries.js tools/check-miniprogram-resources.js tools/check-miniprogram-style-scope.js; do
+            echo "=== $script ==="
+            timeout --kill-after=5s 120s node "$script" || status=1
+          done
+          exit "$status"
+      - name: Backend chat JavaScript syntax and admin governance lifecycle
+        if: ${{ !cancelled() }}
+        run: |
+          find server/assets -name '*.js' -print0 | xargs -0 -n1 node --check
+          node --test tools/test_chat_admin_governance.js
+      - name: Candidate order and chat frontend regressions
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          node --test tools/test_chat_cr31_recovery.js tools/test_chat_av.js
+          node tools/test-order-payment-create-state.js
+      - name: Chat frontend regressions
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          for script in tools/test_chat_s11.js tools/test_chat_s24.js tools/test_chat_s12_business_entry.js tools/test_chat_direct_inbox_merge.js tools/test_chat_conversation_input.js tools/test_chat_lifecycle_regression.js tools/test_chat_notice_recovery.js tools/test_chat_av.js tools/test_chat_browser_context.js tools/test_chat_image_archive.js; do
+            echo "=== $script ==="
+            timeout --kill-after=5s 120s node "$script" || status=1
+          done
+          exit "$status"
+      - name: Startup, routes, order, admin and speech regression
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          for script in \
+            tools/test_miniprogram_startup.js \
+            tools/test_low_frequency_subpackages.js \
+            tools/test_store_subpackage.js \
+            tools/test_chat_voice_provider.js \
+            tools/test_chat_calls.js \
+            tools/test_chat_call_media_ux.js \
+            tools/test_chat_voice_heard.js \
+            tools/test_chat_voice_limit.js \
+            tools/test_chat_media_picker.js \
+            tools/test_review_notice_reconciliation.js \
+            tools/test_notification_inbox_ui.js \
+            tools/test-order-ui-regression.js \
+            tools/test_order_modal_layout.js \
+            tools/test_order_presentation.js \
+            tools/test_v250_admin_platform_income_ui.js \
+            tools/test_v250_admin_workbench_operations_ui.js \
+            tools/test_v250_api_environment.js \
+            tools/test_v250_cancellation_risk_ui.js \
+            tools/test_v250_invite_onboarding_resume.js \
+            tools/test_v250_merchant_order_roles_ui.js \
+            tools/test_v250_negotiation_ui.js \
+            tools/test_v250_order_center_search_ui.js \
+            tools/test_v250_order_closure_ui.js \
+            tools/test_v250_order_draft_close_ui.js \
+            tools/test_v250_order_submit_confirmation_ui.js \
+            tools/test_v250_owner_acceptance_ui.js \
+            tools/test_v250_owner_problem_entry_ui.js \
+            tools/test_v250_platform_order_create_ui.js \
+            tools/test_v250_platform_pricing_ui.js \
+            tools/test_v250_product_template_quick_apply.js \
+            tools/test_v250_product_template_reuse_ui.js \
+            tools/test_v250_worker_after_sales_flow_ui.js \
+            tools/test_v250_worker_completion_submit_ui.js \
+            tools/test_v250_worker_order_ui_cleanup.js \
+            tools/test_v250_worker_service_appointment_ui.js \
+            tools/test_v250_worker_settlement_continuation.js \
+            tools/test_v260_onboarding_notice_compact_ui.js \
+            tools/test_v260_order_return_and_reorder_ui.js \
+            tools/test_v270_tab_publish_state.js \
+          ; do
+            echo "=== $script ==="
+            timeout --kill-after=5s 120s node "$script" || status=1
+          done
+          exit "$status"
+      - name: WXML compiler and template checks
+        if: ${{ !cancelled() }}
+        run: |
+          npm install --no-save --package-lock=false --ignore-scripts miniprogram-compiler@0.2.3
+          node -p "require('miniprogram-compiler/package.json').version"
+          node tools/check-wxml.js --self-test
+          node tools/check-wxml.js --compile
+
+      - name: Cloud function syntax and tool poster contracts
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          npm install --no-save --package-lock=false --ignore-scripts --prefix "$RUNNER_TEMP/cloud-293" acorn@8.15.0
+          export NODE_PATH="$RUNNER_TEMP/cloud-293/node_modules"
+          test ! -d cloudfunctions/robot
+          node -e 'const c=require("./cloudbaserc.json");if(c.functions.some(f=>f.name==="robot"||f.dir==="robot"))process.exit(1)'
+          if git grep -n -E "(name|functionName)[[:space:]]*:[[:space:]]*['\"]robot['\"]" -- miniprogram cloudfunctions; then exit 1; else test "$?" = 1; fi
+          node tools/check-cloudfunction-runtime.js --self-test
+          node tools/check-cloudfunction-runtime.js
+          node tools/test-calculator-results.js
+          node <<'JS'
+          const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm')
+          const root='miniprogram/subpackages/toolShare/index/'
+          const {TOOLS,TEMPLATES,draw}=require('./'+root+'templates.js')
+          const app=JSON.parse(fs.readFileSync('miniprogram/app.json','utf8'))
+          for(const tool of Object.values(TOOLS)){
+            assert.ok((app.subpackages||app.subPackages).some(p=>p.pages.some(q=>'/'+p.root+'/'+q===tool.path)),tool.path)
+            for(const t of TEMPLATES){
+              const calls=[],ctx=new Proxy({}, {get:(_,name)=>(...args)=>calls.push([name,...args])})
+              draw(ctx,Object.keys(TOOLS).find(k=>TOOLS[k]===tool),t.key,'fixture-only.png')
+              assert.deepEqual(calls.filter(c=>c[0]==='drawImage'),[['drawImage','fixture-only.png',30,412,96,96]])
+              assert.ok(calls.some(c=>c[0]==='fillText'&&c[1].includes('微信扫码')))
+            }
+          }
+          async function run(){
+            let p,revision=0,listener,requests=0,hold,unlinks=[],exports=0
+            const api={publicRequest(route,query){requests++;assert.equal(route,'tools.promotion.code');return hold||Promise.resolve({data:{path:TOOLS[query.tool].path,env_version:'trial',mini_code_data_uri:'data:image/png;base64,AAAA'}})}}
+            const env={capture:()=>({revision}),assertCurrent(c){if(c.revision!==revision)throw Error('changed')},onChange(fn){listener=fn;return()=>{listener=null}}}
+            const wx={env:{USER_DATA_PATH:'/fixture'},getFileSystemManager:()=>({writeFile:o=>o.success(),unlink:o=>unlinks.push(o.filePath)}),createCanvasContext:()=>new Proxy({draw:(_,cb)=>cb()},{get:(o,k)=>o[k]||(()=>{})}),canvasToTempFilePath:o=>{exports++;o.success({tempFilePath:'/poster-'+exports})},showToast(){},previewImage(){},saveImageToPhotosAlbum:o=>o.complete()}
+            vm.runInNewContext(fs.readFileSync(root+'index.js','utf8'),{require:x=>x.includes('OrderApi')?api:x.includes('ApiEnvironment')?env:{TOOLS,TEMPLATES,draw},wx,Page:o=>p=o})
+            p.setData=function(data,cb){Object.assign(this.data,data);if(cb)cb()}
+            p.onLoad({tool:'calculator'});await p.generatePoster()
+            assert.equal(requests,1);assert.ok(p.data.posterPath);assert.equal(p.data.codeEnv,'trial')
+            p.data.selected='warm';await p.generatePoster();assert.equal(requests,1)
+            revision++;listener();assert.equal(p.data.posterPath,'');assert.equal(unlinks.length,1)
+            let resolve;hold=new Promise(r=>resolve=r);const pending=p.generatePoster()
+            revision++;listener();resolve({data:{path:TOOLS.calculator.path,env_version:'trial',mini_code_data_uri:'data:image/png;base64,AAAA'}});await pending
+            assert.equal(p.data.posterPath,'');assert.equal(exports,2);p.onUnload();assert.equal(listener,null)
+            console.log('PASS: six tool poster render contracts, cache reuse, stale environment rejection and unload (synthetic canvas/QR)')
+          }
+          run().catch(e=>{console.error(e);process.exitCode=1})
+          JS
+      - name: Full WXSS compiler
+        if: ${{ !cancelled() }}
+        run: |
+          node <<'JS'
+          const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process')
+          // Preserve the original native diagnostic. The wrapper otherwise passes
+          // undefined to unescape-js after a compiler failure.
+          for(const name of ['execFileSync','execSync','spawnSync']){
+            const original=cp[name]
+            cp[name]=function(...args){
+              try{
+                const result=original.apply(this,args)
+                if(name==='spawnSync'&&(result.status!==0||result.error))console.error('native compiler',result.status,String(result.stderr||result.error||''),String(result.stdout||'').slice(0,4096))
+                return result
+              }catch(error){
+                console.error('native compiler',error.status,String(error.stderr||error.message),String(error.stdout||'').slice(0,4096))
+                throw error
+              }
+            }
+          }
+          const compiler=require('miniprogram-compiler'),root=path.resolve('miniprogram')
+          function list(dir){return fs.readdirSync(dir,{withFileTypes:true}).flatMap(e=>e.isDirectory()&&!['node_modules','miniprogram_npm'].includes(e.name)?list(path.join(dir,e.name)):e.isFile()&&e.name.endsWith('.wxss')?[path.relative(root,path.join(dir,e.name))]:[])}
+          const sheets=list(root).sort()
+          console.log('WXSS inputs: '+sheets.length)
+          try{
+            const result=compiler.wxssToJs(root,{maxBuffer:32*1024*1024,wxssList:sheets})
+            if(typeof result!=='string'||!result.trim())throw Error('empty WXSS compiler result')
+            console.log('WXSS full compile: '+sheets.length+' inputs; output chars='+result.length)
+          }catch(error){
+            console.error('wrapper implementation:',compiler.wxssToJs.toString())
+            // A bounded per-package retry localizes the broken stylesheet,
+            // without treating partial compilation as a successful full compile.
+            const packages=new Map()
+            for(const sheet of sheets){
+              const key=sheet.startsWith('subpackages/')?sheet.split('/').slice(0,2).join('/'):'main'
+              if(!packages.has(key))packages.set(key,[])
+              packages.get(key).push(sheet)
+            }
+            // wcsc needs imported sheets in the input list, including common main-package styles.
+            const all=new Set(sheets),closure=files=>{
+              const included=new Set(files),pending=[...files]
+              while(pending.length){
+                const sheet=pending.pop(),source=fs.readFileSync(path.join(root,sheet),'utf8').replace(/\/\*[\s\S]*?\*\//g,'')
+                for(const m of source.matchAll(/@import\s+['"]([^'"]+)['"]/g)){
+                  const target=path.normalize(m[1].startsWith('/')?m[1].slice(1):path.join(path.dirname(sheet),m[1]))
+                  if(all.has(target)&&!included.has(target)){included.add(target);pending.push(target)}
+                }
+              }
+              return [...included].sort()
+            }
+            for(const [name,files] of packages){
+              const inputs=closure(files)
+              try{const output=compiler.wxssToJs(root,{maxBuffer:32*1024*1024,wxssList:inputs});console.log('WXSS diagnostic package',name,inputs.length,typeof output==='string'&&output.length>0?'compiled':'empty')}
+              catch(e){console.error('WXSS diagnostic package failed',name,files.length,String(e.message))}
+            }
+            throw error
+          }
+          JS
+
+
+      - name: Rebuild isolated admin browser runtime
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --no-save --package-lock=false --ignore-scripts --prefix "$RUNNER_TEMP/mc-runtime" esbuild@0.25.12 spark-md5@3.0.2
+          export NODE_PATH="$RUNNER_TEMP/mc-runtime/node_modules"
+          "$RUNNER_TEMP/mc-runtime/node_modules/.bin/esbuild" server/assets/chat-testing-client.js --bundle --platform=browser --format=iife --outfile="$RUNNER_TEMP/chat-testing-runtime.js"
+          node --check "$RUNNER_TEMP/chat-testing-runtime.js"
+          git hash-object "$RUNNER_TEMP/chat-testing-runtime.js"
+          sha256sum "$RUNNER_TEMP/chat-testing-runtime.js"
+          wc -c "$RUNNER_TEMP/chat-testing-runtime.js"
+          cmp "$RUNNER_TEMP/chat-testing-runtime.js" server/assets/chat-testing-runtime.js
+      - name: Retain rebuilt runtime for source reconciliation
+        if: ${{ !cancelled() }}
+        if: false # Private source-derived artifacts must not be published from the public test repository.
+        uses: actions/upload-artifact@v4
+        with:
+          name: fr-runtime-round2
+          path: ${{ runner.temp }}/chat-testing-runtime.js
+          if-no-files-found: error
+          retention-days: 7
+
+  signing-cross-language:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CANDIDATE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: PHP 8.3.37 real signer to worker verifier and three frozen probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          docker run --rm --network none -i -v "$GITHUB_WORKSPACE:/src:ro" -w /src php:8.3.37-cli php > "$RUNNER_TEMP/signing-fixture.json" <<'PHP'
+          <?php
+          if(PHP_VERSION!=='8.3.37')exit(1);
+          require 'server/app/Services/WorkerCloudGatewayService.php';
+          $gateway=new \WorkerAdmin\Services\WorkerCloudGatewayService();
+          $signer=new ReflectionMethod($gateway,'signedEvent');
+          $secret=str_repeat('fixture-secret-',3);
+          $events=[];
+          foreach(['server.activityCutoverStatus','server.storeCutoverStatus','server.userCutoverStatus','admin.health'] as $action){
+              $events[$action]=$signer->invoke($gateway,$action,[],$secret);
+              if($events[$action]['admin_payload']!=='{}')exit(2);
+          }
+          $events['admin.list']=$signer->invoke($gateway,'admin.list',['probe'=>true,'ids'=>['fixture-a','fixture-b'],'profile'=>['name'=>'测试'],'empty_list'=>[]],$secret);
+          echo json_encode($events,JSON_THROW_ON_ERROR);
+          PHP
+          node - "$RUNNER_TEMP/signing-fixture.json" <<'JS'
+          const fs=require('node:fs'),vm=require('node:vm'),crypto=require('node:crypto'),assert=require('node:assert/strict')
+          const events=JSON.parse(fs.readFileSync(process.argv[2],'utf8'))
+          const source=fs.readFileSync('cloudfunctions/worker/index.js','utf8')
+          const pick=(a,b)=>{const i=source.indexOf(a),j=source.indexOf(b,i);assert(i>=0&&j>i);return source.slice(i,j)}
+          const secret='fixture-secret-'.repeat(3)
+          let calls=[],bad='',mode='php'
+          const ctx={crypto,Buffer,Date,process:{env:{WORKER_ADMIN_SECRET:secret,USER_AUTHORITY_MODE:'php',STORE_CATALOG_MODE:'php'}},
+            workerRuntimeConfigMode:()=> 'php',memberPhoneRevealMode:()=> 'disabled',
+            workerSecurityError:(message,code)=>Object.assign(Error(message),{code}),
+            cloud:{callFunction:async({name,data})=>{assert.equal(data.action,'getCapabilities');calls.push(name);return {result:{code:1,data:{contract:bad===name?0:1,function_name:name,activity_authority:mode,user_authority:mode,legacy_user_blocked:true,read_contract:bad===name?0:2,catalog_authority:mode,legacy_catalog_blocked:true}}}}}}
+          vm.runInNewContext(pick('function verifyServerWorkerRequest(','function readableWorkerAdminError(')+pick('function userAuthorityMode()','function miniCallerOpenid()'),ctx)
+          ;(async()=>{
+            for(const [action,event] of Object.entries(events)){
+              const p=ctx.verifyServerWorkerRequest(event)
+              assert.equal(event.action,action)
+              if(action==='admin.list')assert.deepEqual(JSON.parse(JSON.stringify(p)),{probe:true,ids:['fixture-a','fixture-b'],profile:{name:'测试'},empty_list:[]})
+              else assert.equal(JSON.stringify(p),'{}')
+              assert.throws(()=>ctx.verifyServerWorkerRequest({...event,admin_payload:'{"tampered":true}'}),{code:'WORKER_ADMIN_SIGNATURE_MISMATCH'})
+              const array={...event,admin_payload:'[]'}
+              array.admin_signature=crypto.createHmac('sha256',secret).update([array.admin_timestamp,array.admin_nonce,array.action,array.admin_payload].join('.')).digest('hex')
+              assert.throws(()=>ctx.verifyServerWorkerRequest(array),/内容格式不正确/)
+              console.log('PASS: PHP-generated HMAC -> actual worker verifier: '+action)
+            }
+            const activity=await ctx.serverActivityCutoverStatus()
+            assert.equal(activity.contract,1);assert.equal(activity.user_activity_authority,'php');assert.equal(activity.record_activity_authority,'php')
+            const store=await ctx.serverStoreCutoverStatus()
+            assert.equal(store.contract,1);assert.equal(store.worker_catalog_authority,'php');assert.equal(store.store_catalog_authority,'php');assert.equal(store.legacy_catalog_blocked,true)
+            const user=await ctx.serverUserCutoverStatus()
+            assert.equal(user.contract,1);assert.equal(user.worker_user_authority,'php');assert.equal(user.user_authority,'php');assert.equal(user.legacy_user_blocked,true);assert.equal(user.activity.record_activity_authority,'php');assert.equal(user.store.store_catalog_authority,'php')
+            bad='record';await assert.rejects(ctx.serverActivityCutoverStatus(),{code:'ACTIVITY_CUTOVER_PROBE_FAILED'})
+            bad='store';await assert.rejects(ctx.serverStoreCutoverStatus(),{code:'STORE_CUTOVER_PROBE_FAILED'})
+            bad='user';await assert.rejects(ctx.serverUserCutoverStatus(),{code:'USER_CUTOVER_PROBE_FAILED'})
+            bad='';mode='cloud';assert.equal((await ctx.serverActivityCutoverStatus()).record_activity_authority,'cloud')
+            console.log('PASS: all three actual worker probe functions, wrong contract rejection and unfrozen authority reporting')
+          })().catch(e=>{console.error(e);process.exitCode=1})
+          JS
+
+  cloud-native-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - node: '8.9.4'
+            runtime: Nodejs8.9
+          - node: '10.15.3'
+            runtime: Nodejs10.15
+          - node: '16.13.2'
+            runtime: Nodejs16.13
+    env:
+      CANDIDATE_SHA: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          node tools/check-cloudfunction-runtime.js --native '${{ matrix.runtime }}'
+          node <<'JS'
+          const fs=require('fs'),vm=require('vm'),assert=require('assert')
+          const src=fs.readFileSync('cloudfunctions/worker/index.js','utf8')
+          const i=src.indexOf('function validCloudWorkerId('),j=src.indexOf('async function serverAdminWorkerIdentity(',i)
+          assert(i>=0&&j>i)
+          const ctx={};vm.runInNewContext(src.slice(i,j),ctx)
+          const client=fs.readFileSync('miniprogram/utils/AccountActivity.js','utf8')
+          const match=client.match(/type === 'worker' \? (\/\^\[.*?\]\{1,128\}\$\/u) :/)
+          assert(match)
+          const clientRegex=vm.runInNewContext(match[1])
+          const valid=['浙江师傅243','worker-a_01','历史师傅甲','équipe','𠀀师傅','a'.repeat(128)]
+          const invalid=['','../worker','甲/乙','甲\n','甲 乙','甲\t乙','🙂','甲'.repeat(129)]
+          valid.forEach(id=>{assert(ctx.validCloudWorkerId(id),id);assert(clientRegex.test(id),id)})
+          invalid.forEach(id=>{assert(!ctx.validCloudWorkerId(id));assert(!(id.trim()===id&&clientRegex.test(id)))})
+          console.log('PASS exact legacy Unicode IDs and unsafe ID rejection on native runtime')
+          JS
+  trade-domain-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: 1c17c7b87bf05c965a0f67c346c9d6784dd94350
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3.37'
+          extensions: mbstring,pdo_mysql
+          coverage: none
+      - name: Candidate, checksums and admin credential contract
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "1c17c7b87bf05c965a0f67c346c9d6784dd94350"
+          test "$(php -r 'echo PHP_VERSION;')" = 8.3.37
+          php server/tests/upgrade_manifest_checksums_contract.php
+          php tools/test-admin-user-merchant-credential-migration.php
+          find server/app -type f -name '*.php' -print0 | xargs -0 -n1 php -l > "$RUNNER_TEMP/php-lint.log"
+      - name: Proposal normalization and fingerprint, directed order permission boundaries
+        run: |
+          php <<'PHP'
+          <?php
+          spl_autoload_register(static function(string $c):void { $prefix='WorkerAdmin\\'; if(str_starts_with($c,$prefix)){ $p=getcwd().'/server/app/'.str_replace('\\','/',substr($c,strlen($prefix))).'.php'; if(is_file($p))require_once $p; } });
+          use WorkerAdmin\Domain\Order\OrderProposalTerms as Terms;
+          use WorkerAdmin\Domain\Order\DirectedOrder as Directed;
+          use WorkerAdmin\Domain\Order\OrderOperationException;
+          $check=static function(bool $ok,string $why):void{if(!$ok)throw new RuntimeException($why);echo "PASS ".$why.PHP_EOL;};
+          $reject=static function(callable $fn,string $why)use($check):void{try{$fn();}catch(OrderOperationException $e){$check(true,$why);return;}throw new RuntimeException("Expected rejection: ".$why);};
+          $a=Terms::normalize(['category_ids'=>['3',2,3],'total_cents'=>'1200','quantity'=>' 10㎡ ']);
+          $check($a['category_ids']===[2,3]&&$a['total_cents']===1200&&$a['quantity']==='10㎡','canonical proposal inputs');
+          $check(Terms::normalize([])['total_cents']===null,'unpriced proposal is not zero quote');
+          foreach([['total_cents'=>0],['total_cents'=>1.2],['category_ids'=>[0]],['workflow_profile'=>'invalid'],['requirement_note'=>str_repeat('a',3001)]] as $i=>$v)$reject(fn()=>Terms::normalize($v),'invalid proposal input '.$i);
+          $reject(fn()=>Terms::key('short'),'invalid request id');
+          $reject(fn()=>Terms::versions([]),'missing agreement versions');
+          $fee=['rate'=>100,'minimum'=>100];$agreement=['b'=>'2','a'=>'1'];
+          $f=Terms::fingerprint($a,$fee,100,1,1,null,$agreement,'x');
+          $check($f===Terms::fingerprint($a,array_reverse($fee,true),100,1,1,null,array_reverse($agreement,true),'x'),'canonical fingerprint');
+          $check($f!==Terms::fingerprint($a,$fee,100,1,2,null,$agreement,'x'),'revision invalidates fingerprint');
+          $check($f!==Terms::fingerprint($a,$fee,100,1,1,null,$agreement,'y'),'media invalidates fingerprint');
+          $now=1700000000;
+          $order=['creation_channel'=>'chat_proposal','directed_worker_id'=>7,'order_proposal_id'=>9,'order_source_type'=>'consumer','dispatch_mode'=>'multi_quote','audit_status'=>'approved','payment_status'=>'paid','lifecycle_status'=>'active','publish_status'=>'hidden','assignment_status'=>'unassigned','fulfillment_status'=>'not_started','quote_status'=>'waiting','refund_status'=>'none','dispute_status'=>'none','quote_deadline_at'=>gmdate('Y-m-d H:i:s',$now+3600)];
+          $check(Directed::waiting($order,7,$now)&&!Directed::waiting($order,8,$now),'only designated worker can quote');
+          foreach(['audit_status'=>'pending','payment_status'=>'unpaid','publish_status'=>'published','assignment_status'=>'assigned','refund_status'=>'pending','is_demo'=>1,'selected_quote_id'=>8,'quote_deadline_at'=>gmdate('Y-m-d H:i:s',$now)] as $k=>$v)$check(!Directed::waiting(array_replace($order,[$k=>$v]),7,$now),'directed waiting rejects '.$k);
+          $reject(fn()=>Directed::assertNotDirected($order),'no public or grab path');
+          $reject(fn()=>Directed::assertQuoteTarget($order,['quote_type'=>'worker','worker_id'=>8]),'wrong worker quote rejected');
+          $reject(fn()=>Directed::assertQuoteTarget($order,['quote_type'=>'platform','worker_id'=>7]),'platform quote rejected');
+          Directed::assertQuoteTarget($order,['quote_type'=>'worker','worker_id'=>7]);
+          $check(Directed::deadlineDays($order,999)===365&&Directed::deadlineDays([],999)===30,'directed and ordinary expiry bounds');
+          PHP
