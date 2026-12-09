@@ -11,7 +11,7 @@
 | `tools/check-clean-state.py` | 收尾时检查 Git 索引，只允许明确登记的通用基础设施 |
 | `.github/workflows/actions-housekeeping.yml` | 每周清理超过 7 天的 Actions 运行记录和产物 |
 
-经审查的固定验收入口 `.github/workflows/isolated-acceptance.yml` 已安装并完成 readiness 首次真实验收，长期保留。除此之外不长期保留业务模块、版本 SQL、专项夹具、源码压缩包、测试结果文件或临时 workflow。业务断言在正式仓库维护，测试时取对应提交的版本，不在两仓库分别维护。
+经审查的固定验收入口 `.github/workflows/isolated-acceptance.yml` 已安装并完成 readiness 首次真实验收及 full 集中回归，长期保留。除此之外不长期保留业务模块、版本 SQL、专项夹具、源码压缩包、测试结果文件或临时 workflow。业务断言在正式仓库维护，测试时取对应提交的版本，不在两仓库分别维护。
 
 ## 使用边界
 
@@ -28,7 +28,7 @@
 
 后续默认使用一个经维护者审查的常驻验收工作流，避免每轮新建与删除 YAML。界面仅允许手动选择 main、完整 40 位 source SHA 和以下预设套件；不接受任意命令、仓库、路径或分支输入。业务断言仍在 workers 维护，不能用空套件、跳过或静态检查冒充通过。
 
-当前已开放 `readiness`、`trade`；其余六项为计划扩展，不在当前下拉选项中。`trade` 当前覆盖九个指定实库用例，不能视为完整订单资金矩阵。
+八个固定 suite 已全部开放，由 workers 候选内的 `tools/acceptance-plan.json` 动态生成任务矩阵；新增测试通常只需在源码仓维护，不再重新安装工作流。`trade` 的实库和领域契约仍按实际用例取证，不能视为全部订单资金矩阵。
 
 | suite | 范围 |
 | --- | --- |
@@ -41,7 +41,7 @@
 | readiness | PHP/Go 混合依赖门禁及实际权限探针 |
 | release | 联合包本地构建和脱敏结构/校验检查，不发布、不上传私有包 |
 
-首次真实运行 [48350356175](https://github.com/franz-9527/workers-server/actions/runs/48350356175) 已通过；远端树核对五个基础设施文件一致，清理检查器严格模式尚未实际运行。用户明确允许公开仓库运行，不要求私有化或额外人工审批；仍限制工作流修改权限，仅使用既有只读凭据，不扩大授权。执行候选必须是已经审查的 workers main 历史提交，拒绝不属于受信任集成历史的 SHA。公开结果仅限源 SHA、编排 SHA、运行时、固定套件标识、用例状态等脱敏证据；不得发布私有产物。取消、超时、跳过、空匹配、执行失败一律不得登记通过。
+首次真实运行 [48350356175](https://github.com/franz-9527/workers-server/actions/runs/48350356175) 已通过；固定候选 `694631ad892f758503c7f280e7ae27ed32196d0f` 的聊天专项 [48371933517](https://github.com/franz-9527/workers-server/actions/runs/48371933517) 与 full [48375606752](https://github.com/franz-9527/workers-server/actions/runs/48375606752) 均实际成功（full 19/19 Job，含 plan）。严格清理检查已在实际 Run 中通过。新增加的任务按新候选独立验收；不把该 Run 视为真实渠道、真机或全部业务逐项通过。用户明确允许公开仓库运行，不要求私有化或额外人工审批；仍限制工作流修改权限，仅使用既有只读凭据，不扩大授权。执行候选必须是已经审查的 workers main 历史提交，拒绝不属于受信任集成历史的 SHA。公开结果仅限源 SHA、编排 SHA、运行时、固定套件标识、用例状态等脱敏证据；不得发布私有产物。取消、超时、跳过、空匹配、执行失败一律不得登记通过。
 
 当前连接工具没有直接手动 dispatch 能力。后续在 Actions → Isolated acceptance → Run workflow 选择 main、完整 source SHA 和 suite；连接工具读取 Run/Job 结果及源码修复。保留固定入口，不反复安装或删除。
 
