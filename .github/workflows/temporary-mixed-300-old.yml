@@ -90,6 +90,39 @@ jobs:
               rc=1
             fi
           done
+          if (( rc != 0 )); then
+            python3 - "$RUNNER_TEMP/mixed.log" <<'PY'
+          import re, sys
+          from pathlib import Path
+          log=Path(sys.argv[1]).read_text(errors='replace')
+          patterns={
+              'compile_failure': r'\[build failed\]|undefined:|cannot use|unknown field',
+              'test_main_failed': r'panic:|no tests to run',
+              'missing_fixture': r'missing local fixture|explicit fixture paths required',
+              'mysql_network': r'connect: connection refused|i/o timeout',
+              'mysql_auth': r'Error 1045|Access denied',
+              'mysql_sql': r'Error 10(?:54|64)|Error 1146|Error 1142|Error 1049',
+              'project_order': r'fixture projection|fixture conversation',
+              'compose_readiness': r'actual composed readiness|trade readiness mismatch|historical grant rejection mismatch',
+              'daemon_exit': r'daemon start|daemon exit|daemon shutdown timeout',
+              'send_or_receipt': r'HTTP status=|send not accepted|receipt recovery failed|idempotent send count',
+              'test_guard': r'isolated mixed-version job required|explicit historical binary job required',
+          }
+          hits=[k for k,p in patterns.items() if re.search(p,log,re.I)]
+          print('Fixture diagnosis: '+','.join(hits or ['unclassified']))
+          for name in re.findall(r'(?:undefined:|unknown field)\s+([A-Za-z0-9_.]+)',log):
+              print('Compile identifier: '+name)
+          for code in sorted(set(re.findall(r'Error (\d{4})',log))):
+              print('MySQL error code: '+code)
+          for actual,expected in re.findall(r'HTTP status=(\d+) expected=(\d+)',log):
+              print('HTTP actual='+actual+' expected='+expected)
+          for l in log.splitlines():
+              if 'actual composed readiness' in l:
+                  m=re.search(r'actual composed readiness (\d+)',l)
+                  details=re.findall(r'\b(?:CHAT_[A-Z0-9_]+|MYSQL_[A-Z0-9_]+)\b',l)
+                  print('Readiness status: '+(m.group(1) if m else 'unknown')+'; codes: '+','.join(sorted(set(details))))
+          PY
+          fi
           exit "$rc"
       - name: Remove private checkout and generated files
         if: always()
