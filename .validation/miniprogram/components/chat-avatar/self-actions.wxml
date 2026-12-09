@@ -1,7 +1,0 @@
-<template name="selfAvatarActions">
-  <view class="self-avatar-actions">
-    <block wx:for="{{[choiceToken]}}" wx:key="*this" wx:for-item="token"><button wx:if="{{canEdit && canChange && token}}" data-avatar-token="{{token}}" class="self-avatar-action primary" open-type="chooseAvatar" bindtouchstart="captureAvatarAction" bindtap="captureAvatarAction" bindchooseavatar="chooseAvatarAction" disabled="{{busy || refreshing}}" loading="{{busy}}">更换微信头像</button></block>
-    <button wx:if="{{canEdit && hasAvatar}}" class="self-avatar-action secondary" bindtap="removeAvatarAction" disabled="{{busy || refreshing}}">恢复默认头像</button>
-    <view class="self-avatar-note">{{refreshing ? '正在读取头像状态' : (locked ? '头像设置已被管理员限制。' : (!canEdit ? '当前身份暂不能更换头像。' : (!canChange ? '距离上次更换未满30天。' : '头像经内容安全检测及隐私雾化后展示，每30天可更换一次。')))}}</view>
-  </view>
-</template>
