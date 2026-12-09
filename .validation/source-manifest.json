@@ -1,0 +1,10 @@
+{
+  "source_sha": "d758037005fa6e4902eddd311913b91d0c32a733",
+  "scope": "Two lifecycle contract tests using exact UI method excerpts and actual TabBar WXML; not a full source checkout or native UI test",
+  "source_blobs": {
+    "miniprogram/pages/mine/mine.js": "d28d76af795fc24916b6d1eddea6f920bd054fcd",
+    "miniprogram/custom-tab-bar/index.js": "26a2b6dfb77a4c8a8dcadeabed022c0c46deb631",
+    "miniprogram/custom-tab-bar/index.wxml": "aaf424fb1b1c1699781e589f00dd29a76c2b3839",
+    "tools/test_mine_avatar_ui.js": "8b49a133ef35b07b6b548a3ed4979e9fae5e4c63"
+  }
+}
