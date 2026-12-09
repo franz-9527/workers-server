@@ -1,9 +1,12 @@
 
 name: Isolated acceptance
 
-run-name: Acceptance ${{ inputs.suite }} - ${{ inputs.source_sha }}
+run-name: Acceptance ${{ inputs.suite || 'request' }} - ${{ inputs.source_sha || github.sha }}
 
 on:
+  push:
+    branches: [main]
+    paths: ['.github/acceptance-request.json']
   workflow_dispatch:
     inputs:
       source_sha:
@@ -29,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: acceptance-${{ inputs.suite }}-${{ inputs.source_sha }}
+  group: acceptance-${{ inputs.suite || 'request' }}-${{ inputs.source_sha || github.sha }}
   cancel-in-progress: true
 
 env:
@@ -45,23 +48,10 @@ jobs:
 
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
+      source_sha: ${{ steps.request.outputs.source_sha }}
+      suite: ${{ steps.request.outputs.suite }}
 
     steps:
-      - name: Validate parameters
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          test "$GITHUB_REPOSITORY" = "franz-9527/workers-server"
-          test "$GITHUB_REF" = "refs/heads/main"
-
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-
-          case "$SUITE" in
-            readiness|trade|chat|database|admin|miniapp|release|full) ;;
-            *) exit 1 ;;
-          esac
-
       - name: Checkout test infrastructure
         uses: actions/checkout@v4
         with:
@@ -72,6 +62,38 @@ jobs:
         run: |
           python3 infrastructure/tools/check-clean-state.py \
             --require-acceptance
+
+      - name: Validate acceptance request
+        id: request
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "franz-9527/workers-server"
+          test "$GITHUB_REF" = "refs/heads/main"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          if os.environ["GITHUB_EVENT_NAME"] == "push":
+              request = json.loads(Path("infrastructure/.github/acceptance-request.json").read_text(encoding="utf-8"))
+              if not isinstance(request, dict) or set(request) != {"source_sha", "suite"}:
+                  raise SystemExit("Invalid request structure")
+          elif os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+              request = {"source_sha": os.environ["SOURCE_SHA"], "suite": os.environ["SUITE"]}
+          else:
+              raise SystemExit("Unsupported event")
+          sha, suite = request["source_sha"], request["suite"]
+          if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+              raise SystemExit("Invalid source SHA")
+          if suite not in ("readiness", "trade", "chat", "database", "admin", "miniapp", "release", "full"):
+              raise SystemExit("Unsupported suite")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"source_sha={sha}\nsuite={suite}\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"SOURCE_SHA={sha}\nSUITE={suite}\n")
+          PY
 
       - name: Checkout workers source
         uses: actions/checkout@v4
@@ -116,6 +138,9 @@ jobs:
   acceptance:
     name: Acceptance / ${{ matrix.id }}
     needs: plan
+    env:
+      SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
+      SUITE: ${{ needs.plan.outputs.suite }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.timeout }}
 
@@ -153,7 +178,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: franz-9527/workers
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ needs.plan.outputs.source_sha }}
           token: ${{ secrets.WORKERS_READ_TOKEN }}
           fetch-depth: ${{ matrix.fetch_depth }}
           persist-credentials: false

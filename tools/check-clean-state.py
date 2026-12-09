@@ -35,8 +35,9 @@ for entry in result.stdout.split(b"\0"):
 acceptance = ".github/workflows/isolated-acceptance.yml"
 # Exactly one additional named infrastructure file is supported. During
 # transition, its absence is allowed unless strict activation is requested.
-allowed = expected | {acceptance}
-required = allowed if args.require_acceptance else expected
+request = ".github/acceptance-request.json"
+allowed = expected | {acceptance, request}
+required = expected | {acceptance} if args.require_acceptance else expected
 unexpected = sorted(actual - allowed)
 missing = sorted(required - actual)
 if unexpected or missing or invalid:

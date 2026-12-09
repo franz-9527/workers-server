@@ -67,3 +67,7 @@
 - 清理代码文件使用普通提交保留历史；历史敏感对象移除需另走平台敏感数据清除流程，普通删除提交不代表历史数据已移除。
 
 正式仓库规则入口：[`AI 长期项目治理与代码 Review 规范`](https://github.com/franz-9527/workers/blob/main/docs/00-开发治理/AI长期项目治理与代码Review规范.md)、[`GitHub开发与仓库维护手册`](https://github.com/franz-9527/workers/blob/main/docs/00-开发治理/GitHub开发与仓库维护手册.md)、[`持续集成与测试执行规范`](https://github.com/franz-9527/workers/blob/main/docs/08-测试与验收/持续集成与测试执行规范.md)。
+
+### 固定请求文件自动触发
+
+保留现有手动入口。增加 main 上 `.github/acceptance-request.json` 的 push 触发；请求仅含完整历史 source_sha 与八个既定 suite 之一。提交固定请求文件即启动验收，不使用任意命令、外部仓库或分支参数；原有候选祖先校验、只读凭据、隔离 Runner、脱敏结果和清理规则保持不变。仅请求文件变更触发，不因 README 或日常源码更新自动测试。首次请求选择旧版冻结候选 8ef32dea821b31315f85399d457b84e452a85946 的 full，包含原有 18 个任务及已通过的 runtime-contract，预期含 plan 共 20 Job；必须由实际 Actions Run 确认，不能仅凭提交宣称触发成功。
