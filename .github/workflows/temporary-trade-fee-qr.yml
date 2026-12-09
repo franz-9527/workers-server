@@ -49,7 +49,6 @@ jobs:
       CHAT_INTEGRATION: '1'
       CHAT_INTEGRATION_ADMIN_PASSWORD: trade-fixture-only
       CHAT_AUTH_TEST_MYSQL_USER_HOST: '%'
-      CHAT_INTEGRATION_MYSQL_ADDR: 127.0.0.1:${{ job.services.mysql.ports['3306'] }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,10 +65,12 @@ jobs:
         working-directory: isolated/workers-server
         env:
           MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+          MYSQL_PORT: ${{ job.services.mysql.ports['3306'] }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(cat server/VERSION)" = 3.0.0
+          echo "CHAT_INTEGRATION_MYSQL_ADDR=127.0.0.1:$MYSQL_PORT" >> "$GITHUB_ENV"
           docker exec -e MYSQL_PWD="$CHAT_INTEGRATION_ADMIN_PASSWORD" "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
       - uses: actions/setup-go@v6
         with:
