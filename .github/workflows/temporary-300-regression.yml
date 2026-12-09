@@ -588,16 +588,7 @@ jobs:
           test "${#mini[@]}" = 0
           ! grep -Fq 'workers-miniapp-' "$dist/SHA256SUMS.txt"
           echo 'PASS: complete PHP+Go upgrade bundle format and checksum validation (no publication)'
-      - name: Retain validated isolated package artifacts
-        if: ${{ false }} # Private source-derived artifacts must not be published from the public test repository.
-        uses: actions/upload-artifact@v4
-        with:
-          name: regression-joint-round2
-          path: ${{ runner.temp }}/release-dist/
-          retention-days: 7
-          if-no-files-found: error
-
-  historical-upgrade:
+ historical-upgrade:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -1754,17 +1745,7 @@ jobs:
           sha256sum "$RUNNER_TEMP/chat-testing-runtime.js"
           wc -c "$RUNNER_TEMP/chat-testing-runtime.js"
           cmp "$RUNNER_TEMP/chat-testing-runtime.js" server/assets/chat-testing-runtime.js
-      - name: Retain rebuilt runtime for source reconciliation
-        if: ${{ !cancelled() }}
-        if: ${{ false }} # Private source-derived artifacts must not be published from the public test repository.
-        uses: actions/upload-artifact@v4
-        with:
-          name: fr-runtime-round2
-          path: ${{ runner.temp }}/chat-testing-runtime.js
-          if-no-files-found: error
-          retention-days: 7
-
-  signing-cross-language:
+ signing-cross-language:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
