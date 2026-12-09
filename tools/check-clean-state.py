@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Check staged repository contents after isolated validation has been cleaned up."""
+import argparse
 from pathlib import Path
 import subprocess
 import sys
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--require-acceptance", action="store_true",
+                    help="Require the reviewed permanent acceptance workflow after installation.")
+args = parser.parse_args()
 
 root = Path(__file__).resolve().parents[1]
 expected = {
@@ -26,8 +32,13 @@ for entry in result.stdout.split(b"\0"):
     if mode not in (b"100644", b"100755") or stage != b"0":
         invalid.append(path)
 
-unexpected = sorted(actual - expected)
-missing = sorted(expected - actual)
+acceptance = ".github/workflows/isolated-acceptance.yml"
+# Exactly one additional named infrastructure file is supported. During
+# transition, its absence is allowed unless strict activation is requested.
+allowed = expected | {acceptance}
+required = allowed if args.require_acceptance else expected
+unexpected = sorted(actual - allowed)
+missing = sorted(required - actual)
 if unexpected or missing or invalid:
     for label, paths in (("Unexpected tracked file", unexpected),
                          ("Missing infrastructure file", missing),
@@ -37,4 +48,4 @@ if unexpected or missing or invalid:
     print("Stage cleanup changes with git add -A before checking.", file=sys.stderr)
     sys.exit(1)
 
-print(f"Clean-state check passed: {len(expected)} infrastructure files in the Git index.")
+print(f"Clean-state check passed: {len(actual)} infrastructure files in the Git index.")
