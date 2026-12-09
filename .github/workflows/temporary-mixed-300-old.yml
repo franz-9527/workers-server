@@ -86,7 +86,10 @@ jobs:
           before='"mode": "local"}'
           after='"mode": "local", "app_id": "chat-platform-app"}'
           assert s.count(before)==1
-          p.write_text(s.replace(before,after))
+          anchor='f := newFixtureSchema(t, tc.init, tc.tradeGrants)'
+          identity='f.exec("INSERT INTO wechat_identities(user_id,app_id,openid,status,created_at,updated_at) VALUES(10202,?,?,?,?,UTC_TIMESTAMP())", "chat-platform-app", "MixedSyntheticWorker", "active", time.Now().UTC())'
+          assert s.count(anchor)==1
+          p.write_text(s.replace(before,after).replace(anchor,anchor+"\n\t\t\t"+identity))
           PY
           echo "Fixture-only change: local moderation AppID matches synthetic seeded identity"
           cd chat
@@ -127,6 +130,9 @@ jobs:
           for actual,expected in re.findall(r'HTTP status=(\d+) expected=(\d+)',log):
               print('HTTP actual='+actual+' expected='+expected)
           for l in log.splitlines():
+              if 'expected=' in l:
+                  for code in re.findall(r'"code":"([A-Z][A-Z0-9_]+)"',l):
+                      print('Sanitized API code: '+code)
               if 'actual composed readiness' in l:
                   m=re.search(r'actual composed readiness (\d+)',l)
                   details=re.findall(r'\b(?:CHAT_[A-Z0-9_]+|MYSQL_[A-Z0-9_]+)\b',l)
