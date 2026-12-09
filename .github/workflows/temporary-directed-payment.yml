@@ -1,19 +1,19 @@
-name: Temporary trade proposal acceptance
-run-name: Trade proposal acceptance (407810c)
+name: Temporary directed payment acceptance
+run-name: Directed payment acceptance (a9f6af9)
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/temporary-trade-proposal.yml']
+    paths: ['.github/workflows/temporary-directed-payment.yml']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: trade-proposal-acceptance
+  group: directed-payment-acceptance
   cancel-in-progress: true
 jobs:
-  proposal-conversion:
+  directed-payment:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     services:
       mysql:
         image: mysql:5.7.44
@@ -25,7 +25,7 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pfixture-only"
           --health-interval=5s --health-timeout=3s --health-retries=30
     env:
-      CANDIDATE_SHA: 407810cc63f6a215ee2d2dc3643c377d38e893fc
+      CANDIDATE_SHA: a9f6af9fcfd71c6a46289419859932a373f34a99
       CHAT_AUTH_TEST_INTEGRATION: '1'
       CHAT_AUTH_TEST_MYSQL_USER_HOST: '%'
       CHAT_INTEGRATION_ADMIN_PASSWORD: fixture-only
@@ -35,7 +35,7 @@ jobs:
         with:
           repository: franz-9527/workers
           token: ${{ secrets.WORKERS_READ_TOKEN }}
-          ref: 407810cc63f6a215ee2d2dc3643c377d38e893fc
+          ref: a9f6af9fcfd71c6a46289419859932a373f34a99
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
@@ -62,15 +62,15 @@ jobs:
         run: |
           set -euo pipefail
           export CHAT_AUTH_TEST_PHP="$(command -v php)"
-          log="$RUNNER_TEMP/trade-proposal-private.log"
+          log="$RUNNER_TEMP/directed-payment-private.log"
           trap 'rm -f "$log"' EXIT
           set +e
-          go test -json -race -count=1 -timeout=8m ./internal/message -run '^TestMySQL(TradeProposalConversionAndPaymentIdentity|TradeCollectionCodeAuthority|TradeUnifiedFeeEligibility|TradeTailCurrentReceiptAndPaymentFence|TrustedTradeCardPublication)$' >"$log" 2>&1
+          go test -json -race -count=1 -timeout=12m ./internal/message -run '^TestMySQL(DirectedBookingAndOfferSettlement|DirectedMeasurementBalanceSettlement|TradeProposalConversionAndPaymentIdentity|TradeTailCurrentReceiptAndPaymentFence)$' >"$log" 2>&1
           rc=$?
           set -e
           python3 - "$log" "$rc" <<'PY'
           import json,sys
-          expected = {"TestMySQLTradeProposalConversionAndPaymentIdentity","TestMySQLTradeCollectionCodeAuthority","TestMySQLTradeUnifiedFeeEligibility","TestMySQLTradeTailCurrentReceiptAndPaymentFence","TestMySQLTrustedTradeCardPublication"}
+          expected = {"TestMySQLDirectedBookingAndOfferSettlement","TestMySQLDirectedMeasurementBalanceSettlement","TestMySQLTradeProposalConversionAndPaymentIdentity","TestMySQLTradeTailCurrentReceiptAndPaymentFence"}
           results = {}
           diagnostics = set()
           for line in open(sys.argv[1]):
