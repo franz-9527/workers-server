@@ -18,6 +18,12 @@ on:
         options:
           - readiness
           - trade
+          - chat
+          - database
+          - admin
+          - miniapp
+          - release
+          - full
 
 permissions:
   contents: read
@@ -26,68 +32,46 @@ concurrency:
   group: acceptance-${{ inputs.suite }}-${{ inputs.source_sha }}
   cancel-in-progress: true
 
+env:
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  SUITE: ${{ inputs.suite }}
+  GOTOOLCHAIN: local
+
 jobs:
-  acceptance:
+  plan:
+    name: Prepare acceptance matrix
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 10
 
-    services:
-      mysql:
-        image: mysql:5.7.44
-        env:
-          MYSQL_ROOT_PASSWORD: fixture-only
-          MYSQL_ROOT_HOST: '%'
-        ports:
-          - 3306/tcp
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pfixture-only"
-          --health-interval=5s
-          --health-timeout=3s
-          --health-retries=30
-
-      redis:
-        image: redis:8.10.3
-        ports:
-          - 6379/tcp
-        options: >-
-          --health-cmd="redis-cli ping"
-          --health-interval=5s
-          --health-timeout=3s
-          --health-retries=20
-
-    env:
-      SOURCE_SHA: ${{ inputs.source_sha }}
-      SUITE: ${{ inputs.suite }}
-      GOTOOLCHAIN: local
-      CHAT_INTEGRATION: '1'
-      CHAT_AUTH_TEST_INTEGRATION: '1'
-      CHAT_AUTH_TEST_MYSQL_USER_HOST: '%'
-      CHAT_INTEGRATION_ADMIN_PASSWORD: fixture-only
-
-    defaults:
-      run:
-        shell: bash
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
 
     steps:
-      - name: Validate test parameters
+      - name: Validate parameters
+        shell: bash
         run: |
           set -euo pipefail
 
           test "$GITHUB_REPOSITORY" = "franz-9527/workers-server"
           test "$GITHUB_REF" = "refs/heads/main"
 
-          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid source SHA."
-            exit 1
-          fi
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
 
           case "$SUITE" in
-            readiness|trade) ;;
-            *)
-              echo "::error::Unsupported suite."
-              exit 1
-              ;;
+            readiness|trade|chat|database|admin|miniapp|release|full) ;;
+            *) exit 1 ;;
           esac
+
+      - name: Checkout test infrastructure
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: infrastructure
+
+      - name: Check permanent infrastructure
+        run: |
+          python3 infrastructure/tools/check-clean-state.py \
+            --require-acceptance
 
       - name: Checkout workers source
         uses: actions/checkout@v4
@@ -99,8 +83,10 @@ jobs:
           persist-credentials: false
           path: source
 
-      - name: Select exact source commit
+      - name: Select candidate and build matrix
+        id: matrix
         working-directory: source
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -110,182 +96,130 @@ jobs:
 
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
 
+          matrix="$(python3 tools/acceptance-plan.py plan "$SUITE")"
+
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
           echo "Source SHA: $SOURCE_SHA"
           echo "Workflow SHA: $GITHUB_SHA"
           echo "Suite: $SUITE"
 
+          python3 -c \
+            'import json,sys; print("Acceptance jobs:", len(json.loads(sys.argv[1])["include"]))' \
+            "$matrix"
+
+      - name: Cleanup planning checkout
+        if: always()
+        run: |
+          rm -rf -- "$GITHUB_WORKSPACE/source"
+
+  acceptance:
+    name: Acceptance / ${{ matrix.id }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout }}
+
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+
+    services:
+      mysql:
+        image: ${{ matrix.mysql_password != '' && 'mysql:5.7.44' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: ${{ matrix.mysql_password }}
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: ${{ matrix.mysql_database }}
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -p${{ matrix.mysql_password }}"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=30
+
+      redis:
+        image: ${{ matrix.redis && 'redis:8.10.3' || '' }}
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+
+    steps:
+      - name: Checkout exact source candidate
+        uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          fetch-depth: ${{ matrix.fetch_depth }}
+          persist-credentials: false
+          path: source
+
+      - name: Verify source revision
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          echo "Source SHA: $SOURCE_SHA"
+
       - name: Setup Go
+        if: ${{ matrix.go }}
         uses: actions/setup-go@v6
         with:
           go-version-file: source/chat/go.mod
           cache: false
 
+      - name: Setup Node
+        if: ${{ matrix.node != '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Setup Python
+        if: ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
       - name: Setup PHP
+        if: ${{ matrix.php }}
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3.37'
           extensions: mbstring,pdo_mysql,pdo_sqlite,curl,gd,redis
           coverage: none
 
-      - name: Verify runtime versions
+      - name: Execute required acceptance stages
+        working-directory: source
+        shell: bash
         env:
+          ACCEPTANCE_JOB: ${{ matrix.id }}
           MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
-          REDIS_SERVICE_ID: ${{ job.services.redis.id }}
           MYSQL_PORT: ${{ job.services.mysql.ports[3306] }}
+          REDIS_SERVICE_ID: ${{ job.services.redis.id }}
           REDIS_PORT: ${{ job.services.redis.ports[6379] }}
         run: |
           set -euo pipefail
 
-          test "$(php -r 'echo PHP_VERSION;')" = "8.3.37"
+          python3 tools/acceptance-plan.py run "$ACCEPTANCE_JOB"
 
-          docker exec \
-            -e MYSQL_PWD=fixture-only \
-            "$MYSQL_SERVICE_ID" \
-            mysql -uroot -Nse 'SELECT VERSION()' \
-            | grep -E '^5\.7\.44(-log)?$'
-
-          redis_version="$(
-            docker exec "$REDIS_SERVICE_ID" \
-              redis-cli --raw INFO server \
-              | tr -d '\r' \
-              | sed -n 's/^redis_version://p'
-          )"
-
-          test "$redis_version" = "8.10.3"
-
-          echo "PHP 8.3.37 verified"
-          echo "MySQL 5.7.44 verified"
-          echo "Redis 8.10.3 verified"
-
-          go version
-
-          echo "CHAT_INTEGRATION_MYSQL_ADDR=127.0.0.1:$MYSQL_PORT" >> "$GITHUB_ENV"
-          echo "CHAT_INTEGRATION_REDIS_ADDR=127.0.0.1:$REDIS_PORT" >> "$GITHUB_ENV"
-          echo "CHAT_AUTH_TEST_REDIS_ADDRESS=127.0.0.1:$REDIS_PORT" >> "$GITHUB_ENV"
-          echo "CHAT_AUTH_TEST_PHP=$(command -v php)" >> "$GITHUB_ENV"
-
-      - name: Run acceptance suite
-        working-directory: source/chat
-        run: |
-          set -euo pipefail
-          umask 077
-
-          run_checked() {
-            local package="$1"
-            local pattern="$2"
-            shift 2
-
-            local log
-            local rc=0
-            local result=0
-
-            log="$(mktemp "$RUNNER_TEMP/acceptance.XXXXXX")"
-
-            go test -json -race -count=1 \
-              -timeout=12m \
-              "$package" \
-              -run "$pattern" >"$log" 2>&1 || rc=$?
-
-            python3 - "$log" "$rc" "$@" <<'PY' || result=$?
-          import json
-          import sys
-
-          path = sys.argv[1]
-          exit_code = int(sys.argv[2])
-          expected = set(sys.argv[3:])
-          results = {}
-
-          with open(path, encoding="utf-8", errors="replace") as stream:
-              for line in stream:
-                  try:
-                      event = json.loads(line)
-                  except ValueError:
-                      continue
-
-                  name = event.get("Test")
-                  action = event.get("Action")
-
-                  if name in expected and action in {
-                      "pass", "fail", "skip"
-                  }:
-                      results[name] = action
-
-          for name in sorted(expected):
-              print(name, results.get(name, "not-executed"))
-
-          passed = sum(
-              results.get(name) == "pass"
-              for name in expected
-          )
-
-          print(f"Required tests: {passed}/{len(expected)}")
-
-          if exit_code or passed != len(expected):
-              sys.exit(1)
-          PY
-
-            rm -f "$log"
-            return "$result"
-          }
-
-          failed=0
-
-          case "$SUITE" in
-            readiness)
-              run_checked \
-                ./internal/message \
-                '^TestMySQL(TradeMixedDependencyGate|TrustedTradeCardPublication)$' \
-                TestMySQLTradeMixedDependencyGate \
-                TestMySQLTrustedTradeCardPublication \
-                || failed=1
-
-              run_checked \
-                ./internal/dependencies \
-                '^TestMySQL57RedisIntegration$/^trade_schema_readiness$' \
-                TestMySQL57RedisIntegration \
-                TestMySQL57RedisIntegration/trade_schema_readiness \
-                || failed=1
-              ;;
-
-            trade)
-              run_checked \
-                ./internal/message \
-                '^TestMySQL(TradeUnifiedFeeEligibility|TradeCollectionCodeAuthority|TrustedTradeCardPublication|TradeMediaStorageAndReceiptAuthority|TradeProposalConversionAndPaymentIdentity|DirectedBookingAndOfferSettlement|DirectedQuoteDistanceAndSupplement|DirectedMeasurementBalanceSettlement|TradeTailCurrentReceiptAndPaymentFence)$' \
-                TestMySQLTradeUnifiedFeeEligibility \
-                TestMySQLTradeCollectionCodeAuthority \
-                TestMySQLTrustedTradeCardPublication \
-                TestMySQLTradeMediaStorageAndReceiptAuthority \
-                TestMySQLTradeProposalConversionAndPaymentIdentity \
-                TestMySQLDirectedBookingAndOfferSettlement \
-                TestMySQLDirectedQuoteDistanceAndSupplement \
-                TestMySQLDirectedMeasurementBalanceSettlement \
-                TestMySQLTradeTailCurrentReceiptAndPaymentFence \
-                || failed=1
-              ;;
-
-            *)
-              echo "::error::Unsupported suite."
-              exit 1
-              ;;
-          esac
-
-          exit "$failed"
-
-      - name: Cleanup temporary source and logs
+      - name: Cleanup temporary source
         if: always()
+        shell: bash
         run: |
-          rm -rf -- "$GITHUB_WORKSPACE/source"
+          sudo rm -rf -- "$GITHUB_WORKSPACE/source"
 
-          find "$RUNNER_TEMP" \
-            -maxdepth 1 \
-            -type f \
-            -name 'acceptance.*' \
-            -delete
-
-      - name: Record acceptance status
+      - name: Record acceptance result
         if: always()
         env:
+          ACCEPTANCE_JOB: ${{ matrix.id }}
           JOB_STATUS: ${{ job.status }}
+        shell: bash
         run: |
           {
             echo "## Isolated acceptance"
@@ -295,8 +229,6 @@ jobs:
             echo "| Source SHA | $SOURCE_SHA |"
             echo "| Workflow SHA | $GITHUB_SHA |"
             echo "| Suite | $SUITE |"
+            echo "| Job | $ACCEPTANCE_JOB |"
             echo "| Status | $JOB_STATUS |"
-            echo "| PHP target | 8.3.37 |"
-            echo "| MySQL target | 5.7.44 |"
-            echo "| Redis target | 8.10.3 |"
           } >> "$GITHUB_STEP_SUMMARY"
