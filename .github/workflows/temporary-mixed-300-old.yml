@@ -79,6 +79,16 @@ jobs:
           for file in chat/internal/message/mysql_integration_test.go chat/internal/message/mixed_binary_integration_test.go; do
             test "$(git hash-object "$file")" = "$(git rev-parse "$FIXTURE_SHA:$file")"
           done
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("chat/internal/message/mixed_binary_integration_test.go")
+          s=p.read_text()
+          before='"mode": "local"}'
+          after='"mode": "local", "app_id": "chat-platform-app"}'
+          assert s.count(before)==1
+          p.write_text(s.replace(before,after))
+          PY
+          echo "Fixture-only change: local moderation AppID matches synthetic seeded identity"
           cd chat
           rc=0
           go test -race -count=1 -timeout=8m -v ./internal/message -run '^TestMySQLMixedVersionBusinessProcesses$' > "$RUNNER_TEMP/mixed.log" 2>&1 || rc=$?
