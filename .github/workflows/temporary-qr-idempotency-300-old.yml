@@ -1,18 +1,18 @@
-name: 3.0.0 frozen payment race acceptance
+name: 3.0.0 frozen QR idempotency concurrency acceptance
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/temporary-payment-race-300-old.yml']
+    paths: ['.github/workflows/temporary-qr-idempotency-300-old.yml']
 permissions:
   contents: read
 jobs:
-  payment-race:
+  qr-idempotency:
     if: github.repository == 'franz-9527/workers-server'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 20
     env:
       SOURCE_SHA: 8ef32dea821b31315f85399d457b84e452a85946
-      FIXTURE_SHA: 2d6977f4428763c897c19dbfc1bbb0c13497072a
+      FIXTURE_SHA: 93ba1b31f9cda6ca963183844923863c545f6b82
       GOTOOLCHAIN: local
     services:
       mysql:
@@ -33,8 +33,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           path: source
-      - name: Verify pinned source and exact test overlay
+      - name: Pin frozen business SHA and exact test overlay
         working-directory: source
+        shell: bash
         run: |
           set -euo pipefail
           git merge-base --is-ancestor "$SOURCE_SHA" HEAD
@@ -42,11 +43,10 @@ jobs:
           git checkout --quiet --detach "$SOURCE_SHA"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(cat server/VERSION)" = 3.0.0
-          for path in server/tests/chat_platform_fixture.php server/tests/trade_proposal_conversion_fixture.php; do
-            git restore --source "$FIXTURE_SHA" --worktree -- "$path"
-            test "$(git hash-object "$path")" = "$(git rev-parse "$FIXTURE_SHA:$path")"
-          done
-          test "$(git diff --name-only | wc -l)" = 2
+          path=chat/internal/message/trade_fee_qr_integration_test.go
+          git restore --source "$FIXTURE_SHA" --worktree -- "$path"
+          test "$(git hash-object "$path")" = "$(git rev-parse "$FIXTURE_SHA:$path")"
+          test "$(git diff --name-only)" = "$path"
           echo "Source SHA: $SOURCE_SHA"
           echo "Fixture SHA: $FIXTURE_SHA"
       - uses: actions/setup-go@v6
@@ -58,7 +58,7 @@ jobs:
           php-version: '8.3.37'
           extensions: mbstring,pdo_mysql,pdo_sqlite,curl,gd,redis
           coverage: none
-      - name: Run actual MySQL payment and refund competition
+      - name: Run real MySQL PHP and Go QR authority acceptance
         working-directory: source
         shell: bash
         env:
@@ -75,33 +75,28 @@ jobs:
           test "$(go env GOVERSION)" = "$(awk '$1=="go"{print "go"$2;exit}' chat/go.mod)"
           docker exec -e MYSQL_PWD=fixture-only "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
           export CHAT_AUTH_TEST_PHP="$(command -v php)"
-          for path in server/tests/chat_platform_fixture.php server/tests/trade_proposal_conversion_fixture.php; do
-            php -l "$path" > "$RUNNER_TEMP/payment-lint.log" 2>&1 || { echo 'fixture lint failed'; exit 1; }
-          done
+          php -l server/tests/chat_platform_fixture.php > "$RUNNER_TEMP/qr-lint.log" 2>&1 || { echo 'PHP fixture lint failed'; exit 1; }
           cd chat
           rc=0
-          go test -race -count=1 -timeout=10m -v ./internal/message -run '^TestMySQLDirected(BookingAndOfferSettlement|MeasurementBalanceSettlement)$' > "$RUNNER_TEMP/payment-race.log" 2>&1 || rc=$?
-          for name in TestMySQLDirectedBookingAndOfferSettlement TestMySQLDirectedMeasurementBalanceSettlement; do
-            if grep -Fq -- "--- PASS: $name (" "$RUNNER_TEMP/payment-race.log"; then
-              echo "$name: PASS"
-            else
-              echo "$name: NOT PASSED"
-              rc=1
-            fi
-          done
-          if (( rc != 0 )); then
-            python3 - "$RUNNER_TEMP/payment-race.log" <<'PY'
+          go test -race -count=1 -timeout=8m -v ./internal/message -run '^TestMySQLTradeCollectionCodeAuthority$' > "$RUNNER_TEMP/qr-race.log" 2>&1 || rc=$?
+          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeCollectionCodeAuthority (' "$RUNNER_TEMP/qr-race.log"; then
+            echo 'TestMySQLTradeCollectionCodeAuthority: PASS'
+            echo 'Concurrent same-intent 8-caller publication: PASS'
+            echo 'One message, one receipt, one first-contact increment: PASS'
+          else
+            echo 'TestMySQLTradeCollectionCodeAuthority: NOT PASSED'
+            python3 - "$RUNNER_TEMP/qr-race.log" <<'PY'
           import sys
           from pathlib import Path
           log=Path(sys.argv[1]).read_text(errors='replace')
-          for label in ('race input','race payment ownership','race refund exists','race ready marker','race release timeout','race completion marker','race private directory','race child launch','race readiness timeout','race release marker','race completion timeout','race child result','independent full compensation only','duplicate success one compensation','refund terminal survives repeated and late callbacks','booking business event exactly once','one assignment despite repeat callbacks'):
-              if label in log:
-                  print('diagnostic:',label)
+          for line in log.splitlines():
+              if any(k in line.lower() for k in ('concurrent idempotent','different message identities','committed','quota','panic:','fatal error:','trade fixture:')):
+                  print(line[:240])
           PY
             exit 1
           fi
-      - name: Remove private checkout and logs
+      - name: Remove private checkout and temporary logs
         if: always()
         run: |
           sudo rm -rf -- "$GITHUB_WORKSPACE/source"
-          rm -f -- "$RUNNER_TEMP/payment-race.log" "$RUNNER_TEMP/payment-lint.log"
+          rm -f -- "$RUNNER_TEMP/qr-race.log" "$RUNNER_TEMP/qr-lint.log"
