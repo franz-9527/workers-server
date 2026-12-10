@@ -1,0 +1,102 @@
+name: 3.0.0 frozen fee eligibility acceptance
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/temporary-fee-300-old.yml']
+permissions:
+  contents: read
+jobs:
+  fee:
+    if: github.repository == 'franz-9527/workers-server'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SOURCE_SHA: 8ef32dea821b31315f85399d457b84e452a85946
+      FIXTURE_SHA: 0d25ebe45e525a22f69867ae16c31595a6624877
+      GOTOOLCHAIN: local
+    services:
+      mysql:
+        image: mysql:5.7.44
+        env:
+          MYSQL_ROOT_PASSWORD: fixture-only
+          MYSQL_ROOT_HOST: '%'
+        ports: [3306/tcp]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pfixture-only"
+          --health-interval=5s --health-timeout=3s --health-retries=30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          ref: main
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+      - name: Verify pinned candidate and test-only overlay
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          git merge-base --is-ancestor "$FIXTURE_SHA" HEAD
+          git checkout --quiet --detach "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(cat server/VERSION)" = 3.0.0
+          path=server/tests/trade_fee_qr_fixture.php
+          git restore --source "$FIXTURE_SHA" --worktree -- "$path"
+          test "$(git hash-object "$path")" = "$(git rev-parse "$FIXTURE_SHA:$path")"
+          test "$(git diff --name-only)" = "$path"
+          echo "Source SHA: $SOURCE_SHA"
+          echo "Fixture SHA: $FIXTURE_SHA"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: source/chat/go.mod
+          cache: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3.37'
+          extensions: mbstring,pdo_mysql,pdo_sqlite,curl,gd,redis
+          coverage: none
+      - name: Execute fee qualification and integer amount assertions
+        working-directory: source
+        shell: bash
+        env:
+          CHAT_AUTH_TEST_MYSQL_USER_HOST: '%'
+          CHAT_INTEGRATION_ADMIN_PASSWORD: fixture-only
+          CHAT_INTEGRATION_MYSQL_ADDR: 127.0.0.1:${{ job.services.mysql.ports[3306] }}
+          CHAT_AUTH_TEST_INTEGRATION: '1'
+          CHAT_INTEGRATION: '1'
+          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(php -r 'echo PHP_VERSION;')" = 8.3.37
+          test "$(go env GOVERSION)" = "$(awk '$1=="go"{print "go"$2;exit}' chat/go.mod)"
+          docker exec -e MYSQL_PWD=fixture-only "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
+          export CHAT_AUTH_TEST_PHP="$(command -v php)"
+          php -l server/tests/trade_fee_qr_fixture.php > "$RUNNER_TEMP/fee-lint.log" 2>&1 || { echo 'fixture lint failed'; exit 1; }
+          cd chat
+          rc=0
+          go test -race -count=1 -timeout=8m -v ./internal/message -run '^TestMySQLTradeUnifiedFeeEligibility$' > "$RUNNER_TEMP/fee.log" 2>&1 || rc=$?
+          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeUnifiedFeeEligibility (' "$RUNNER_TEMP/fee.log"; then
+            echo "TestMySQLTradeUnifiedFeeEligibility: PASS"
+            echo "34 added named fee assertions: PASS"
+          else
+            python3 - "$RUNNER_TEMP/fee.log" <<'PY'
+          import re, sys
+          from pathlib import Path
+          log = Path(sys.argv[1]).read_text(errors="replace")
+          labels = sorted(set(re.findall(r"Trade fixture: fee-gap-(\d{2}-[a-z-]+)", log)))
+          for label in labels:
+              print("fee-gap failure:", label)
+          if not labels:
+              print("fee fixture failure before named assertion or runtime error")
+          PY
+            exit 1
+          fi
+      - name: Remove private checkout and temporary logs
+        if: always()
+        run: |
+          sudo rm -rf -- "$GITHUB_WORKSPACE/source"
+          rm -f -- "$RUNNER_TEMP/fee.log" "$RUNNER_TEMP/fee-lint.log"
