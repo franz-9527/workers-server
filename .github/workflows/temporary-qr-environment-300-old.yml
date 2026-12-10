@@ -1,18 +1,18 @@
-name: 3.0.0 frozen exact merchant collaboration QR scope
+name: 3.0.0 frozen QR environment and expiry isolation
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/temporary-qr-group-scope-exact-300-old.yml']
+    paths: ['.github/workflows/temporary-qr-environment-300-old.yml']
 permissions:
   contents: read
 jobs:
-  qr-group:
+  qr-environment:
     if: github.repository == 'franz-9527/workers-server'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       SOURCE_SHA: 8ef32dea821b31315f85399d457b84e452a85946
-      FIXTURE_SHA: 292614edf2cf7b0c2405ff47531d0b8a2f1825d0
+      FIXTURE_SHA: b45c634a2096ec6bbb4032dbbdb932ef44286b05
       GOTOOLCHAIN: local
     services:
       mysql:
@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           path: source
-      - name: Pin frozen business SHA and exact scope fixture
+      - name: Pin frozen source and exact QR fixture overlays
         working-directory: source
         shell: bash
         run: |
@@ -57,7 +57,7 @@ jobs:
           php-version: '8.3.37'
           extensions: mbstring,pdo_mysql,pdo_sqlite,curl,gd,redis
           coverage: none
-      - name: Run exact collaboration-scope MySQL acceptance
+      - name: Run MySQL QR authority, expiry, environment and idempotency
         working-directory: source
         shell: bash
         env:
@@ -75,27 +75,27 @@ jobs:
           docker exec -e MYSQL_PWD=fixture-only "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
           export CHAT_AUTH_TEST_PHP="$(command -v php)"
           for path in server/tests/chat_platform_fixture.php server/tests/trade_fee_qr_fixture.php; do
-            if ! php -l "$path" > "$RUNNER_TEMP/qr-group-lint.log" 2>&1; then
-              echo "PHP lint failed: $path"; sed -n '1,30p' "$RUNNER_TEMP/qr-group-lint.log"; exit 1
+            if ! php -l "$path" > "$RUNNER_TEMP/qr-env-lint.log" 2>&1; then
+              echo "PHP lint failed: $path"; sed -n '1,30p' "$RUNNER_TEMP/qr-env-lint.log"; exit 1
             fi
           done
           cd chat
           rc=0
-          go test -race -count=1 -timeout=12m -v ./internal/message -run '^TestMySQLTradeCollectionCodeMultiOrderAndGroupScope$' > "$RUNNER_TEMP/qr-group.log" 2>&1 || rc=$?
-          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeCollectionCodeMultiOrderAndGroupScope (' "$RUNNER_TEMP/qr-group.log"; then
-            echo 'TestMySQLTradeCollectionCodeMultiOrderAndGroupScope: PASS'
-            echo 'Direct any-completed-order scope: PASS'
-            echo 'Exact merchant collaboration group scope: PASS'
-            echo 'Group cannot borrow another order completion: PASS'
+          go test -race -count=1 -timeout=12m -v ./internal/message -run '^TestMySQLTradeCollectionCodeAuthority$' > "$RUNNER_TEMP/qr-env.log" 2>&1 || rc=$?
+          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeCollectionCodeAuthority (' "$RUNNER_TEMP/qr-env.log"; then
+            echo 'TestMySQLTradeCollectionCodeAuthority: PASS'
+            echo 'Cross-environment intent rejected without message: PASS'
+            echo 'Expired intent rejected without message: PASS'
+            echo 'Eight concurrent duplicate calls still commit one message: PASS'
           else
-            echo 'TestMySQLTradeCollectionCodeMultiOrderAndGroupScope: NOT PASSED'
-            python3 - "$RUNNER_TEMP/qr-group.log" <<'PY'
+            echo 'TestMySQLTradeCollectionCodeAuthority: NOT PASSED'
+            python3 - "$RUNNER_TEMP/qr-env.log" <<'PY'
           import sys
           from pathlib import Path
           log=Path(sys.argv[1]).read_text(errors='replace')
           for line in log.splitlines():
-              if 'multi-order-group unlock' in line or 'Trade fixture:' in line:
-                  print(line[:1600])
+              if any(k in line.lower() for k in ('trade intent','qr-fixture','fatal error:','panic:','trade fixture:')):
+                  print(line[:320])
           PY
             exit 1
           fi
@@ -103,4 +103,4 @@ jobs:
         if: always()
         run: |
           sudo rm -rf -- "$GITHUB_WORKSPACE/source"
-          rm -f -- "$RUNNER_TEMP/qr-group.log" "$RUNNER_TEMP/qr-group-lint.log"
+          rm -f -- "$RUNNER_TEMP/qr-env.log" "$RUNNER_TEMP/qr-env-lint.log"
