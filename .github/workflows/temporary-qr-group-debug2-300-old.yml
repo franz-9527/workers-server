@@ -1,18 +1,18 @@
-name: 3.0.0 frozen QR environment and expiry isolation
+name: 3.0.0 frozen collaboration projection diagnostics
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/temporary-qr-environment-300-old.yml']
+    paths: ['.github/workflows/temporary-qr-group-debug2-300-old.yml']
 permissions:
   contents: read
 jobs:
-  qr-environment:
+  collaboration-debug:
     if: github.repository == 'franz-9527/workers-server'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       SOURCE_SHA: 8ef32dea821b31315f85399d457b84e452a85946
-      FIXTURE_SHA: b45c634a2096ec6bbb4032dbbdb932ef44286b05
+      FIXTURE_SHA: 51b633f2ce4b58739e75e3e215c7d6aa3de11fd5
       GOTOOLCHAIN: local
     services:
       mysql:
@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           path: source
-      - name: Pin frozen source and exact QR fixture overlays
+      - name: Pin frozen business SHA and exact collaboration diagnostics
         working-directory: source
         shell: bash
         run: |
@@ -57,7 +57,7 @@ jobs:
           php-version: '8.3.37'
           extensions: mbstring,pdo_mysql,pdo_sqlite,curl,gd,redis
           coverage: none
-      - name: Run MySQL QR authority, expiry, environment and idempotency
+      - name: Run actual PHP to Go collaboration projection
         working-directory: source
         shell: bash
         env:
@@ -75,28 +75,25 @@ jobs:
           docker exec -e MYSQL_PWD=fixture-only "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
           export CHAT_AUTH_TEST_PHP="$(command -v php)"
           for path in server/tests/chat_platform_fixture.php server/tests/trade_fee_qr_fixture.php; do
-            if ! php -l "$path" > "$RUNNER_TEMP/qr-env-lint.log" 2>&1; then
-              echo "PHP lint failed: $path"; sed -n '1,30p' "$RUNNER_TEMP/qr-env-lint.log"; exit 1
+            if ! php -l "$path" > "$RUNNER_TEMP/collab-lint.log" 2>&1; then
+              echo "PHP lint failed: $path"; sed -n '1,30p' "$RUNNER_TEMP/collab-lint.log"; exit 1
             fi
           done
           cd chat
           rc=0
-          go test -race -count=1 -timeout=12m -v ./internal/message -run '^TestMySQLTradeCollectionCodeAuthority$' > "$RUNNER_TEMP/qr-env.log" 2>&1 || rc=$?
-          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeCollectionCodeAuthority (' "$RUNNER_TEMP/qr-env.log"; then
-            echo 'TestMySQLTradeCollectionCodeAuthority: PASS'
-            echo 'Cross-environment intent rejected without message: PASS'
-            echo 'Expired intent rejected without message: PASS'
-            echo 'Eight concurrent duplicate calls still commit one message: PASS'
+          go test -race -count=1 -timeout=12m -v ./internal/message -run '^TestMySQLTradeCollectionCodeMultiOrderAndGroupScope$' > "$RUNNER_TEMP/collab.log" 2>&1 || rc=$?
+          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeCollectionCodeMultiOrderAndGroupScope (' "$RUNNER_TEMP/collab.log"; then
+            echo 'TestMySQLTradeCollectionCodeMultiOrderAndGroupScope: PASS'
           else
-            echo 'TestMySQLTradeCollectionCodeAuthority: NOT PASSED'
-            python3 - "$RUNNER_TEMP/qr-env.log" <<'PY'
+            echo 'TestMySQLTradeCollectionCodeMultiOrderAndGroupScope: NOT PASSED'
+            python3 - "$RUNNER_TEMP/collab.log" <<'PY'
           import sys
           from pathlib import Path
           log=Path(sys.argv[1]).read_text(errors='replace')
           for line in log.splitlines():
-              if ('trade_fee_qr_integration_test.go:' in line or line.startswith('--- FAIL:') or line.startswith('FAIL') or
-                  any(k in line.lower() for k in ('trade intent','qr-fixture','fatal error:','panic:','trade fixture:','unexpected','not found','invalid intent'))):
-                  print(line[:600])
+              if ('trade_fee_qr_integration_test.go:' in line or 'collaboration projection missing' in line or
+                  'multi-order-group unlock' in line or 'Trade fixture:' in line or line.startswith('--- FAIL:')):
+                  print(line[:2400])
           PY
             exit 1
           fi
@@ -104,4 +101,4 @@ jobs:
         if: always()
         run: |
           sudo rm -rf -- "$GITHUB_WORKSPACE/source"
-          rm -f -- "$RUNNER_TEMP/qr-env.log" "$RUNNER_TEMP/qr-env-lint.log"
+          rm -f -- "$RUNNER_TEMP/collab.log" "$RUNNER_TEMP/collab-lint.log"
