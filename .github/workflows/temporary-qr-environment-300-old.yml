@@ -94,8 +94,9 @@ jobs:
           from pathlib import Path
           log=Path(sys.argv[1]).read_text(errors='replace')
           for line in log.splitlines():
-              if any(k in line.lower() for k in ('trade intent','qr-fixture','fatal error:','panic:','trade fixture:')):
-                  print(line[:320])
+              if ('trade_fee_qr_integration_test.go:' in line or line.startswith('--- FAIL:') or line.startswith('FAIL') or
+                  any(k in line.lower() for k in ('trade intent','qr-fixture','fatal error:','panic:','trade fixture:','unexpected','not found','invalid intent'))):
+                  print(line[:600])
           PY
             exit 1
           fi
