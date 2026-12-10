@@ -1,18 +1,18 @@
-name: 3.0.0 frozen refund callback ordering acceptance
+name: 3.0.0 frozen merchant group QR authority diagnostics
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/temporary-refund-ordering-300-old.yml']
+    paths: ['.github/workflows/temporary-qr-group-debug-300-old.yml']
 permissions:
   contents: read
 jobs:
-  refund-ordering:
+  qr-group-debug:
     if: github.repository == 'franz-9527/workers-server'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       SOURCE_SHA: 8ef32dea821b31315f85399d457b84e452a85946
-      FIXTURE_SHA: 2258eafa5afc0baa905c05b63b5a489970f08465
+      FIXTURE_SHA: 583e337796a8be55c953b7f19433a47489ea5d9e
       GOTOOLCHAIN: local
     services:
       mysql:
@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           path: source
-      - name: Pin frozen business SHA and exact refund test fixture overlays
+      - name: Pin frozen source and exact diagnostic fixture overlays
         working-directory: source
         shell: bash
         run: |
@@ -43,13 +43,11 @@ jobs:
           git checkout --quiet --detach "$SOURCE_SHA"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(cat server/VERSION)" = 3.0.0
-          for path in server/tests/chat_platform_fixture.php server/tests/trade_proposal_conversion_fixture.php; do
+          for path in server/tests/chat_platform_fixture.php server/tests/trade_fee_qr_fixture.php chat/internal/message/trade_fee_qr_integration_test.go; do
             git restore --source "$FIXTURE_SHA" --worktree -- "$path"
             test "$(git hash-object "$path")" = "$(git rev-parse "$FIXTURE_SHA:$path")"
           done
-          test "$(git diff --name-only | wc -l)" = 2
-          echo "Source SHA: $SOURCE_SHA"
-          echo "Fixture SHA: $FIXTURE_SHA"
+          test "$(git diff --name-only | wc -l)" = 3
       - uses: actions/setup-go@v6
         with:
           go-version-file: source/chat/go.mod
@@ -59,7 +57,7 @@ jobs:
           php-version: '8.3.37'
           extensions: mbstring,pdo_mysql,pdo_sqlite,curl,gd,redis
           coverage: none
-      - name: Run real payment and refund settlement against MySQL 5.7
+      - name: Run MySQL 5.7 group and support scope assertions
         working-directory: source
         shell: bash
         env:
@@ -76,31 +74,25 @@ jobs:
           test "$(go env GOVERSION)" = "$(awk '$1=="go"{print "go"$2;exit}' chat/go.mod)"
           docker exec -e MYSQL_PWD=fixture-only "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
           export CHAT_AUTH_TEST_PHP="$(command -v php)"
-          for path in server/tests/chat_platform_fixture.php server/tests/trade_proposal_conversion_fixture.php; do
-            if ! php -l "$path" > "$RUNNER_TEMP/refund-lint.log" 2>&1; then
-              echo "PHP lint failed: $path"
-              sed -n '1,30p' "$RUNNER_TEMP/refund-lint.log"
-              exit 1
+          for path in server/tests/chat_platform_fixture.php server/tests/trade_fee_qr_fixture.php; do
+            if ! php -l "$path" > "$RUNNER_TEMP/qr-debug-lint.log" 2>&1; then
+              echo "PHP lint failed: $path"; sed -n '1,30p' "$RUNNER_TEMP/qr-debug-lint.log"; exit 1
             fi
           done
           cd chat
           rc=0
-          go test -race -count=1 -timeout=12m -v ./internal/message -run '^TestMySQLTradeProposalConversionAndPaymentIdentity$' > "$RUNNER_TEMP/refund-ordering.log" 2>&1 || rc=$?
-          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeProposalConversionAndPaymentIdentity (' "$RUNNER_TEMP/refund-ordering.log"; then
-            echo 'TestMySQLTradeProposalConversionAndPaymentIdentity: PASS'
-            echo 'PROCESSING leaves refund state unchanged: PASS'
-            echo 'ABNORMAL records recoverable failure without re-credit: PASS'
-            echo 'CLOSED survives late ABNORMAL: PASS'
-            echo 'Duplicate and late success preserve one terminal refund: PASS'
+          go test -race -count=1 -timeout=12m -v ./internal/message -run '^TestMySQLTradeCollectionCodeMultiOrderAndGroupScope$' > "$RUNNER_TEMP/qr-debug.log" 2>&1 || rc=$?
+          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeCollectionCodeMultiOrderAndGroupScope (' "$RUNNER_TEMP/qr-debug.log"; then
+            echo 'TestMySQLTradeCollectionCodeMultiOrderAndGroupScope: PASS'
           else
-            echo 'TestMySQLTradeProposalConversionAndPaymentIdentity: NOT PASSED'
-            python3 - "$RUNNER_TEMP/refund-ordering.log" <<'PY'
+            echo 'TestMySQLTradeCollectionCodeMultiOrderAndGroupScope: NOT PASSED'
+            python3 - "$RUNNER_TEMP/qr-debug.log" <<'PY'
           import sys
           from pathlib import Path
           log=Path(sys.argv[1]).read_text(errors='replace')
           for line in log.splitlines():
-              if any(k in line.lower() for k in ('refund','trade fixture:','race','fatal error:','panic:')):
-                  print(line[:320])
+              if 'multi-order-group unlock' in line or 'Trade fixture:' in line:
+                  print(line[:1200])
           PY
             exit 1
           fi
@@ -108,4 +100,4 @@ jobs:
         if: always()
         run: |
           sudo rm -rf -- "$GITHUB_WORKSPACE/source"
-          rm -f -- "$RUNNER_TEMP/refund-ordering.log" "$RUNNER_TEMP/refund-lint.log"
+          rm -f -- "$RUNNER_TEMP/qr-debug.log" "$RUNNER_TEMP/qr-debug-lint.log"
