@@ -1,18 +1,18 @@
-name: 3.0.0 frozen QR multi-order and group scope acceptance
+name: 3.0.0 frozen receipt last-slot concurrency acceptance
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/temporary-qr-multi-order-300-old.yml']
+    paths: ['.github/workflows/temporary-receipt-race-300-old.yml']
 permissions:
   contents: read
 jobs:
-  qr-multi-order:
+  receipt-race:
     if: github.repository == 'franz-9527/workers-server'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       SOURCE_SHA: 8ef32dea821b31315f85399d457b84e452a85946
-      FIXTURE_SHA: 63773a9154506605a5c4b6d9ea8cb5dc32d90db7
+      FIXTURE_SHA: ef412b77e7985c9c21d6a0505b40653fc20c9ee7
       GOTOOLCHAIN: local
     services:
       mysql:
@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           path: source
-      - name: Pin frozen business SHA and exact QR test overlays
+      - name: Pin frozen business SHA and exact receipt race fixture overlays
         working-directory: source
         shell: bash
         run: |
@@ -43,11 +43,11 @@ jobs:
           git checkout --quiet --detach "$SOURCE_SHA"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(cat server/VERSION)" = 3.0.0
-          for path in server/tests/chat_platform_fixture.php server/tests/trade_fee_qr_fixture.php chat/internal/message/trade_fee_qr_integration_test.go; do
+          for path in server/tests/chat_platform_fixture.php server/tests/trade_media_storage_fixture.php; do
             git restore --source "$FIXTURE_SHA" --worktree -- "$path"
             test "$(git hash-object "$path")" = "$(git rev-parse "$FIXTURE_SHA:$path")"
           done
-          test "$(git diff --name-only | wc -l)" = 3
+          test "$(git diff --name-only | wc -l)" = 2
           echo "Source SHA: $SOURCE_SHA"
           echo "Fixture SHA: $FIXTURE_SHA"
       - uses: actions/setup-go@v6
@@ -59,7 +59,7 @@ jobs:
           php-version: '8.3.37'
           extensions: mbstring,pdo_mysql,pdo_sqlite,curl,gd,redis
           coverage: none
-      - name: Run actual Direct and order-group PHP/Go MySQL acceptance
+      - name: Run actual PHP media repository with two competing uploads
         working-directory: source
         shell: bash
         env:
@@ -76,29 +76,29 @@ jobs:
           test "$(go env GOVERSION)" = "$(awk '$1=="go"{print "go"$2;exit}' chat/go.mod)"
           docker exec -e MYSQL_PWD=fixture-only "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
           export CHAT_AUTH_TEST_PHP="$(command -v php)"
-          for path in server/tests/chat_platform_fixture.php server/tests/trade_fee_qr_fixture.php; do
-            if ! php -l "$path" > "$RUNNER_TEMP/qr-multi-lint.log" 2>&1; then
+          for path in server/tests/chat_platform_fixture.php server/tests/trade_media_storage_fixture.php; do
+            if ! php -l "$path" > "$RUNNER_TEMP/receipt-lint.log" 2>&1; then
               echo "PHP lint failed: $path"
-              sed -n '1,30p' "$RUNNER_TEMP/qr-multi-lint.log"
+              sed -n '1,30p' "$RUNNER_TEMP/receipt-lint.log"
               exit 1
             fi
           done
           cd chat
           rc=0
-          go test -race -count=1 -timeout=10m -v ./internal/message -run '^TestMySQLTradeCollectionCodeMultiOrderAndGroupScope$' > "$RUNNER_TEMP/qr-multi.log" 2>&1 || rc=$?
-          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeCollectionCodeMultiOrderAndGroupScope (' "$RUNNER_TEMP/qr-multi.log"; then
-            echo 'TestMySQLTradeCollectionCodeMultiOrderAndGroupScope: PASS'
-            echo 'Direct any-completed-order scope: PASS'
-            echo 'Order group single-order scope: PASS'
-            echo 'No completed order => both cards invalid: PASS'
+          go test -race -count=1 -timeout=10m -v ./internal/message -run '^TestMySQLTradeMediaStorageAndReceiptAuthority$' > "$RUNNER_TEMP/receipt-race.log" 2>&1 || rc=$?
+          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeMediaStorageAndReceiptAuthority (' "$RUNNER_TEMP/receipt-race.log"; then
+            echo 'TestMySQLTradeMediaStorageAndReceiptAuthority: PASS'
+            echo 'Two independent uploads compete for the last receipt slot: PASS'
+            echo 'Exactly one upload commits; final formal receipt count remains three: PASS'
+            echo 'Assignment change and service-fee lock regressions: PASS'
           else
-            echo 'TestMySQLTradeCollectionCodeMultiOrderAndGroupScope: NOT PASSED'
-            python3 - "$RUNNER_TEMP/qr-multi.log" <<'PY'
+            echo 'TestMySQLTradeMediaStorageAndReceiptAuthority: NOT PASSED'
+            python3 - "$RUNNER_TEMP/receipt-race.log" <<'PY'
           import sys
           from pathlib import Path
           log=Path(sys.argv[1]).read_text(errors='replace')
           for line in log.splitlines():
-              if any(k in line.lower() for k in ('multi-order-','fatal error:','panic:','trade fixture:','card: result=')):
+              if any(k in line.lower() for k in ('receipt race','trade media fixture:','fatal error:','panic:','最多上传')):
                   print(line[:240])
           PY
             exit 1
@@ -107,4 +107,4 @@ jobs:
         if: always()
         run: |
           sudo rm -rf -- "$GITHUB_WORKSPACE/source"
-          rm -f -- "$RUNNER_TEMP/qr-multi.log" "$RUNNER_TEMP/qr-multi-lint.log"
+          rm -f -- "$RUNNER_TEMP/receipt-race.log" "$RUNNER_TEMP/receipt-lint.log"
