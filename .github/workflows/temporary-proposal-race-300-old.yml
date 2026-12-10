@@ -1,18 +1,18 @@
-name: 3.0.0 frozen media promotion lock acceptance
+name: 3.0.0 frozen proposal cancel and accept race
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/temporary-media-lock-300-old.yml']
+    paths: ['.github/workflows/temporary-proposal-race-300-old.yml']
 permissions:
   contents: read
 jobs:
-  media-lock:
+  proposal-race:
     if: github.repository == 'franz-9527/workers-server'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       SOURCE_SHA: 8ef32dea821b31315f85399d457b84e452a85946
-      FIXTURE_SHA: 3a88503fbcc5e3036173c1e020a0516fed4c4900
+      FIXTURE_SHA: 2396412eb5685e8ed9c3a70b337a863274a41b85
       GOTOOLCHAIN: local
     services:
       mysql:
@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           path: source
-      - name: Pin frozen business SHA and exact media fixture overlay
+      - name: Pin frozen business SHA and exact race test overlays
         working-directory: source
         shell: bash
         run: |
@@ -43,10 +43,11 @@ jobs:
           git checkout --quiet --detach "$SOURCE_SHA"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(cat server/VERSION)" = 3.0.0
-          path=server/tests/trade_media_storage_fixture.php
-          git restore --source "$FIXTURE_SHA" --worktree -- "$path"
-          test "$(git hash-object "$path")" = "$(git rev-parse "$FIXTURE_SHA:$path")"
-          test "$(git diff --name-only)" = "$path"
+          for path in server/tests/chat_platform_fixture.php server/tests/trade_proposal_conversion_fixture.php chat/internal/message/trade_proposal_conversion_integration_test.go; do
+            git restore --source "$FIXTURE_SHA" --worktree -- "$path"
+            test "$(git hash-object "$path")" = "$(git rev-parse "$FIXTURE_SHA:$path")"
+          done
+          test "$(git diff --name-only | wc -l)" = 3
           echo "Source SHA: $SOURCE_SHA"
           echo "Fixture SHA: $FIXTURE_SHA"
       - uses: actions/setup-go@v6
@@ -58,7 +59,7 @@ jobs:
           php-version: '8.3.37'
           extensions: mbstring,pdo_mysql,pdo_sqlite,curl,gd,redis
           coverage: none
-      - name: Run real MySQL media storage and cross-session lock acceptance
+      - name: Run actual PHP repositories in competing MySQL sessions
         working-directory: source
         shell: bash
         env:
@@ -75,22 +76,24 @@ jobs:
           test "$(go env GOVERSION)" = "$(awk '$1=="go"{print "go"$2;exit}' chat/go.mod)"
           docker exec -e MYSQL_PWD=fixture-only "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
           export CHAT_AUTH_TEST_PHP="$(command -v php)"
-          php -l server/tests/trade_media_storage_fixture.php > "$RUNNER_TEMP/media-lint.log" 2>&1 || { echo 'media fixture lint failed'; exit 1; }
+          for path in server/tests/chat_platform_fixture.php server/tests/trade_proposal_conversion_fixture.php; do
+            php -l "$path" > "$RUNNER_TEMP/proposal-lint.log" 2>&1 || { echo 'proposal fixture lint failed'; exit 1; }
+          done
           cd chat
           rc=0
-          go test -race -count=1 -timeout=10m -v ./internal/message -run '^TestMySQLTradeMediaStorageAndReceiptAuthority$' > "$RUNNER_TEMP/media-race.log" 2>&1 || rc=$?
-          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeMediaStorageAndReceiptAuthority (' "$RUNNER_TEMP/media-race.log"; then
-            echo 'TestMySQLTradeMediaStorageAndReceiptAuthority: PASS'
-            echo 'Independent MySQL session lock exclusion: PASS'
-            echo 'Media CAS, immutable key, checksum and receipt gates: PASS'
+          go test -race -count=1 -timeout=10m -v ./internal/message -run '^TestMySQLTradeProposalCancelAcceptRace$' > "$RUNNER_TEMP/proposal-race.log" 2>&1 || rc=$?
+          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeProposalCancelAcceptRace (' "$RUNNER_TEMP/proposal-race.log"; then
+            echo 'TestMySQLTradeProposalCancelAcceptRace: PASS'
+            echo 'Exactly one terminal winner (cancel or accept): PASS'
+            echo 'Formal order count matches winning terminal state: PASS'
           else
-            echo 'TestMySQLTradeMediaStorageAndReceiptAuthority: NOT PASSED'
-            python3 - "$RUNNER_TEMP/media-race.log" <<'PY'
+            echo 'TestMySQLTradeProposalCancelAcceptRace: NOT PASSED'
+            python3 - "$RUNNER_TEMP/proposal-race.log" <<'PY'
           import sys
           from pathlib import Path
           log=Path(sys.argv[1]).read_text(errors='replace')
           for line in log.splitlines():
-              if any(k in line.lower() for k in ('media lock','promotion lock','concurrent promotion','trade media fixture:','trade media ')):
+              if any(k in line.lower() for k in ('proposal race','trade fixture:','fatal error:','panic:','concurrent confirmation')):
                   print(line[:240])
           PY
             exit 1
@@ -99,4 +102,4 @@ jobs:
         if: always()
         run: |
           sudo rm -rf -- "$GITHUB_WORKSPACE/source"
-          rm -f -- "$RUNNER_TEMP/media-race.log" "$RUNNER_TEMP/media-lint.log"
+          rm -f -- "$RUNNER_TEMP/proposal-race.log" "$RUNNER_TEMP/proposal-lint.log"
