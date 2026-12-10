@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 25
     env:
       SOURCE_SHA: 8ef32dea821b31315f85399d457b84e452a85946
-      FIXTURE_SHA: 51b633f2ce4b58739e75e3e215c7d6aa3de11fd5
+      FIXTURE_SHA: 60d162afb9d3b64ffc1cc0e74a6765ea7e29ceae
       GOTOOLCHAIN: local
     services:
       mysql:
