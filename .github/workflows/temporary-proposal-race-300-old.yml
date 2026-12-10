@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 25
     env:
       SOURCE_SHA: 8ef32dea821b31315f85399d457b84e452a85946
-      FIXTURE_SHA: 2396412eb5685e8ed9c3a70b337a863274a41b85
+      FIXTURE_SHA: 781f8a6008accf6f40456a7e93b059f772f74f3a
       GOTOOLCHAIN: local
     services:
       mysql:
@@ -77,7 +77,12 @@ jobs:
           docker exec -e MYSQL_PWD=fixture-only "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
           export CHAT_AUTH_TEST_PHP="$(command -v php)"
           for path in server/tests/chat_platform_fixture.php server/tests/trade_proposal_conversion_fixture.php; do
-            php -l "$path" > "$RUNNER_TEMP/proposal-lint.log" 2>&1 || { echo 'proposal fixture lint failed'; exit 1; }
+            if ! php -l "$path" > "$RUNNER_TEMP/proposal-lint.log" 2>&1; then
+              echo "PHP lint failed: $path"
+              sed -n '1,30p' "$RUNNER_TEMP/proposal-lint.log"
+              exit 1
+            fi
+            echo "PHP lint passed: $path"
           done
           cd chat
           rc=0
