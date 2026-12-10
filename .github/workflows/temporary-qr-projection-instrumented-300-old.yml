@@ -1,12 +1,12 @@
-name: 3.0.0 frozen collaboration projection diagnostics
+name: 3.0.0 frozen collaboration projection SQL diagnostics
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/temporary-qr-group-debug2-300-old.yml']
+    paths: ['.github/workflows/temporary-qr-projection-instrumented-300-old.yml']
 permissions:
   contents: read
 jobs:
-  collaboration-debug:
+  projection-debug:
     if: github.repository == 'franz-9527/workers-server'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           path: source
-      - name: Pin frozen business SHA and exact collaboration diagnostics
+      - name: Pin frozen source and exact test fixtures
         working-directory: source
         shell: bash
         run: |
@@ -48,6 +48,55 @@ jobs:
             test "$(git hash-object "$path")" = "$(git rev-parse "$FIXTURE_SHA:$path")"
           done
           test "$(git diff --name-only | wc -l)" = 3
+      - name: Add temporary SQL error diagnostics without changing control flow
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace(path, old, new):
+              p=Path(path); s=p.read_text()
+              if old not in s: raise SystemExit("diagnostic anchor missing: "+path)
+              p.write_text(s.replace(old,new,1))
+          p=Path("chat/internal/conversation/consumer.go")
+          s=p.read_text()
+          if '"fmt"' not in s: s=s.replace('"errors"','"errors"\n\t"fmt"',1)
+          old="""if err != nil {
+          		return err
+          	}
+          	if current.ConversationType"""
+          new="""if err != nil {
+          		fmt.Printf("projection CurrentLocked error: %T %v\\n", err, err)
+          		return err
+          	}
+          	if current.ConversationType"""
+          if old not in s: raise SystemExit("consumer CurrentLocked anchor missing")
+          s=s.replace(old,new,1)
+          old="""if err = s.apply(ctx, tx, p); err != nil {
+          		return err
+          	}"""
+          new="""if err = s.apply(ctx, tx, p); err != nil {
+          		fmt.Printf("projection apply error: %T %v\\n", err, err)
+          		return err
+          	}"""
+          if old not in s: raise SystemExit("consumer apply anchor missing")
+          s=s.replace(old,new,1);p.write_text(s)
+          p=Path("chat/internal/policy/projection.go")
+          s=p.read_text()
+          if '"fmt"' not in s: s=s.replace('"errors"','"errors"\n\t"fmt"',1)
+          start=s.index("func (r *Reader) CurrentLocked")
+          end=s.index("func (r *Reader) CheckEpochsLocked",start)
+          part=s[start:end].replace("return Projection{}, ports.ErrUnavailable","fmt.Printf(\"CurrentLocked SQL error: %v\\\\n\", err)\n\t\t\treturn Projection{}, ports.ErrUnavailable")
+          s=s[:start]+part+s[end:];p.write_text(s)
+          p=Path("chat/internal/conversation/store.go")
+          s=p.read_text()
+          if '"fmt"' not in s: s=s.replace('"errors"','"errors"\n\t"fmt"',1)
+          start=s.index("func (s *Store) apply")
+          end=s.index("func nullableAssignment",start)
+          part=s[start:end].replace("return ports.ErrUnavailable","fmt.Printf(\"policy apply SQL error: %v\\\\n\", err)\n\t\treturn ports.ErrUnavailable")
+          s=s[:start]+part+s[end:];p.write_text(s)
+          PY
       - uses: actions/setup-go@v6
         with:
           go-version-file: source/chat/go.mod
@@ -57,7 +106,7 @@ jobs:
           php-version: '8.3.37'
           extensions: mbstring,pdo_mysql,pdo_sqlite,curl,gd,redis
           coverage: none
-      - name: Run actual PHP to Go collaboration projection
+      - name: Run collaboration projection diagnostic
         working-directory: source
         shell: bash
         env:
@@ -71,13 +120,10 @@ jobs:
           set -euo pipefail
           umask 077
           test "$(php -r 'echo PHP_VERSION;')" = 8.3.37
-          test "$(go env GOVERSION)" = "$(awk '$1=="go"{print "go"$2;exit}' chat/go.mod)"
           docker exec -e MYSQL_PWD=fixture-only "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
           export CHAT_AUTH_TEST_PHP="$(command -v php)"
           for path in server/tests/chat_platform_fixture.php server/tests/trade_fee_qr_fixture.php; do
-            if ! php -l "$path" > "$RUNNER_TEMP/collab-lint.log" 2>&1; then
-              echo "PHP lint failed: $path"; sed -n '1,30p' "$RUNNER_TEMP/collab-lint.log"; exit 1
-            fi
+            php -l "$path" > "$RUNNER_TEMP/collab-lint.log" 2>&1 || { echo "PHP lint failed: $path"; exit 1; }
           done
           cd chat
           rc=0
@@ -89,15 +135,13 @@ jobs:
             python3 - "$RUNNER_TEMP/collab.log" <<'PY'
           import sys
           from pathlib import Path
-          log=Path(sys.argv[1]).read_text(errors='replace')
-          for line in log.splitlines():
-              if ('trade_fee_qr_integration_test.go:' in line or 'collaboration projection missing' in line or
-                  'multi-order-group unlock' in line or 'Trade fixture:' in line or line.startswith('--- FAIL:')):
-                  print(line[:2400])
+          for line in Path(sys.argv[1]).read_text(errors='replace').splitlines():
+              if any(k in line for k in ('projection CurrentLocked error:', 'CurrentLocked SQL error:', 'projection apply error:', 'policy apply SQL error:', 'collaboration projection missing', 'multi-order-group unlock', 'Trade fixture:')):
+                  print(line[:1000])
           PY
             exit 1
           fi
-      - name: Remove private checkout and temporary logs
+      - name: Remove private checkout and logs
         if: always()
         run: |
           sudo rm -rf -- "$GITHUB_WORKSPACE/source"
