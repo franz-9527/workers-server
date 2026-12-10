@@ -1,8 +1,8 @@
-name: 3.0.0 frozen QR multi-order and merchant collaboration scope acceptance
+name: 3.0.0 frozen QR multi-order scope acceptance (projection-corrected)
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/temporary-qr-multi-order-300-old.yml']
+    paths: ['.github/workflows/temporary-qr-multi-order-retry-300-old.yml']
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 25
     env:
       SOURCE_SHA: 8ef32dea821b31315f85399d457b84e452a85946
-      FIXTURE_SHA: e32cc5f1db7fb0971feffe3df58b1a4b19229cd4
+      FIXTURE_SHA: 9d83a6e42104f1592457f4ed36c5822ab3dd755b
       GOTOOLCHAIN: local
     services:
       mysql:
@@ -99,7 +99,7 @@ jobs:
           log=Path(sys.argv[1]).read_text(errors='replace')
           for line in log.splitlines():
               if any(k in line.lower() for k in ('multi-order-','fatal error:','panic:','trade fixture:','card: result=')):
-                  print(line[:240])
+                  print(line[:320])
           PY
             exit 1
           fi
