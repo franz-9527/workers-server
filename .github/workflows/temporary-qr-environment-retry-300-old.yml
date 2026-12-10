@@ -1,0 +1,107 @@
+name: 3.0.0 frozen QR environment and expiry isolation (sender enforced)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/temporary-qr-environment-retry-300-old.yml']
+permissions:
+  contents: read
+jobs:
+  qr-environment:
+    if: github.repository == 'franz-9527/workers-server'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SOURCE_SHA: 8ef32dea821b31315f85399d457b84e452a85946
+      FIXTURE_SHA: 282cba296a94022d00f420890a1a99b82ff3bd52
+      GOTOOLCHAIN: local
+    services:
+      mysql:
+        image: mysql:5.7.44
+        env:
+          MYSQL_ROOT_PASSWORD: fixture-only
+          MYSQL_ROOT_HOST: '%'
+        ports: [3306/tcp]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pfixture-only"
+          --health-interval=5s --health-timeout=3s --health-retries=30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          ref: main
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+      - name: Pin frozen source and exact QR fixture overlays
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          git merge-base --is-ancestor "$FIXTURE_SHA" HEAD
+          git checkout --quiet --detach "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(cat server/VERSION)" = 3.0.0
+          for path in server/tests/chat_platform_fixture.php server/tests/trade_fee_qr_fixture.php chat/internal/message/trade_fee_qr_integration_test.go; do
+            git restore --source "$FIXTURE_SHA" --worktree -- "$path"
+            test "$(git hash-object "$path")" = "$(git rev-parse "$FIXTURE_SHA:$path")"
+          done
+          test "$(git diff --name-only | wc -l)" = 3
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: source/chat/go.mod
+          cache: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3.37'
+          extensions: mbstring,pdo_mysql,pdo_sqlite,curl,gd,redis
+          coverage: none
+      - name: Run MySQL QR authority, expiry, environment and idempotency
+        working-directory: source
+        shell: bash
+        env:
+          CHAT_AUTH_TEST_MYSQL_USER_HOST: '%'
+          CHAT_INTEGRATION_ADMIN_PASSWORD: fixture-only
+          CHAT_INTEGRATION_MYSQL_ADDR: 127.0.0.1:${{ job.services.mysql.ports[3306] }}
+          CHAT_AUTH_TEST_INTEGRATION: '1'
+          CHAT_INTEGRATION: '1'
+          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(php -r 'echo PHP_VERSION;')" = 8.3.37
+          test "$(go env GOVERSION)" = "$(awk '$1=="go"{print "go"$2;exit}' chat/go.mod)"
+          docker exec -e MYSQL_PWD=fixture-only "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
+          export CHAT_AUTH_TEST_PHP="$(command -v php)"
+          for path in server/tests/chat_platform_fixture.php server/tests/trade_fee_qr_fixture.php; do
+            if ! php -l "$path" > "$RUNNER_TEMP/qr-env-lint.log" 2>&1; then
+              echo "PHP lint failed: $path"; sed -n '1,30p' "$RUNNER_TEMP/qr-env-lint.log"; exit 1
+            fi
+          done
+          cd chat
+          rc=0
+          go test -race -count=1 -timeout=12m -v ./internal/message -run '^TestMySQLTradeCollectionCodeAuthority$' > "$RUNNER_TEMP/qr-env.log" 2>&1 || rc=$?
+          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeCollectionCodeAuthority (' "$RUNNER_TEMP/qr-env.log"; then
+            echo 'TestMySQLTradeCollectionCodeAuthority: PASS'
+            echo 'Cross-environment intent rejected without message: PASS'
+            echo 'Expired intent rejected without message: PASS'
+            echo 'Eight concurrent duplicate calls still commit one message: PASS'
+          else
+            echo 'TestMySQLTradeCollectionCodeAuthority: NOT PASSED'
+            python3 - "$RUNNER_TEMP/qr-env.log" <<'PY'
+          import sys
+          from pathlib import Path
+          log=Path(sys.argv[1]).read_text(errors='replace')
+          for line in log.splitlines():
+              if ('trade_fee_qr_integration_test.go:' in line or line.startswith('--- FAIL:') or line.startswith('FAIL') or
+                  any(k in line.lower() for k in ('trade intent','qr-fixture','fatal error:','panic:','trade fixture:','unexpected','not found','invalid intent'))):
+                  print(line[:600])
+          PY
+            exit 1
+          fi
+      - name: Remove private checkout and temporary logs
+        if: always()
+        run: |
+          sudo rm -rf -- "$GITHUB_WORKSPACE/source"
+          rm -f -- "$RUNNER_TEMP/qr-env.log" "$RUNNER_TEMP/qr-env-lint.log"
