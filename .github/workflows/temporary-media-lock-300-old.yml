@@ -1,18 +1,18 @@
-name: 3.0.0 frozen QR idempotency concurrency acceptance
+name: 3.0.0 frozen media promotion lock acceptance
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/temporary-qr-idempotency-300-old.yml']
+    paths: ['.github/workflows/temporary-media-lock-300-old.yml']
 permissions:
   contents: read
 jobs:
-  qr-idempotency:
+  media-lock:
     if: github.repository == 'franz-9527/workers-server'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       SOURCE_SHA: 8ef32dea821b31315f85399d457b84e452a85946
-      FIXTURE_SHA: 93ba1b31f9cda6ca963183844923863c545f6b82
+      FIXTURE_SHA: 3a88503fbcc5e3036173c1e020a0516fed4c4900
       GOTOOLCHAIN: local
     services:
       mysql:
@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           path: source
-      - name: Pin frozen business SHA and exact test overlay
+      - name: Pin frozen business SHA and exact media fixture overlay
         working-directory: source
         shell: bash
         run: |
@@ -43,7 +43,7 @@ jobs:
           git checkout --quiet --detach "$SOURCE_SHA"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(cat server/VERSION)" = 3.0.0
-          path=chat/internal/message/trade_fee_qr_integration_test.go
+          path=server/tests/trade_media_storage_fixture.php
           git restore --source "$FIXTURE_SHA" --worktree -- "$path"
           test "$(git hash-object "$path")" = "$(git rev-parse "$FIXTURE_SHA:$path")"
           test "$(git diff --name-only)" = "$path"
@@ -58,7 +58,7 @@ jobs:
           php-version: '8.3.37'
           extensions: mbstring,pdo_mysql,pdo_sqlite,curl,gd,redis
           coverage: none
-      - name: Run real MySQL PHP and Go QR authority acceptance
+      - name: Run real MySQL media storage and cross-session lock acceptance
         working-directory: source
         shell: bash
         env:
@@ -75,22 +75,22 @@ jobs:
           test "$(go env GOVERSION)" = "$(awk '$1=="go"{print "go"$2;exit}' chat/go.mod)"
           docker exec -e MYSQL_PWD=fixture-only "$MYSQL_SERVICE_ID" mysql -uroot -Nse 'SELECT VERSION()' | grep -E '^5\.7\.44(-log)?$'
           export CHAT_AUTH_TEST_PHP="$(command -v php)"
-          php -l server/tests/chat_platform_fixture.php > "$RUNNER_TEMP/qr-lint.log" 2>&1 || { echo 'PHP fixture lint failed'; exit 1; }
+          php -l server/tests/trade_media_storage_fixture.php > "$RUNNER_TEMP/media-lint.log" 2>&1 || { echo 'media fixture lint failed'; exit 1; }
           cd chat
           rc=0
-          go test -race -count=1 -timeout=8m -v ./internal/message -run '^TestMySQLTradeCollectionCodeAuthority$' > "$RUNNER_TEMP/qr-race.log" 2>&1 || rc=$?
-          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeCollectionCodeAuthority (' "$RUNNER_TEMP/qr-race.log"; then
-            echo 'TestMySQLTradeCollectionCodeAuthority: PASS'
-            echo 'Concurrent same-intent 8-caller publication: PASS'
-            echo 'One message, one receipt, one first-contact increment: PASS'
+          go test -race -count=1 -timeout=10m -v ./internal/message -run '^TestMySQLTradeMediaStorageAndReceiptAuthority$' > "$RUNNER_TEMP/media-race.log" 2>&1 || rc=$?
+          if (( rc == 0 )) && grep -Fq -- '--- PASS: TestMySQLTradeMediaStorageAndReceiptAuthority (' "$RUNNER_TEMP/media-race.log"; then
+            echo 'TestMySQLTradeMediaStorageAndReceiptAuthority: PASS'
+            echo 'Independent MySQL session lock exclusion: PASS'
+            echo 'Media CAS, immutable key, checksum and receipt gates: PASS'
           else
-            echo 'TestMySQLTradeCollectionCodeAuthority: NOT PASSED'
-            python3 - "$RUNNER_TEMP/qr-race.log" <<'PY'
+            echo 'TestMySQLTradeMediaStorageAndReceiptAuthority: NOT PASSED'
+            python3 - "$RUNNER_TEMP/media-race.log" <<'PY'
           import sys
           from pathlib import Path
           log=Path(sys.argv[1]).read_text(errors='replace')
           for line in log.splitlines():
-              if any(k in line.lower() for k in ('concurrent idempotent','different message identities','committed','quota','panic:','fatal error:','trade fixture:')):
+              if any(k in line.lower() for k in ('media lock','promotion lock','concurrent promotion','trade media fixture:','trade media ')):
                   print(line[:240])
           PY
             exit 1
@@ -99,4 +99,4 @@ jobs:
         if: always()
         run: |
           sudo rm -rf -- "$GITHUB_WORKSPACE/source"
-          rm -f -- "$RUNNER_TEMP/qr-race.log" "$RUNNER_TEMP/qr-lint.log"
+          rm -f -- "$RUNNER_TEMP/media-race.log" "$RUNNER_TEMP/media-lint.log"
