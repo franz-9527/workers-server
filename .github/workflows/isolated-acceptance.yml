@@ -23,6 +23,7 @@ on:
           - trade
           - chat
           - sc
+          - oc-gap
           - database
           - admin
           - miniapp
@@ -88,7 +89,7 @@ jobs:
           sha, suite = request["source_sha"], request["suite"]
           if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
               raise SystemExit("Invalid source SHA")
-          if suite not in ("readiness", "trade", "chat", "sc", "database", "admin", "miniapp", "release", "full"):
+          if suite not in ("readiness", "trade", "chat", "sc", "oc-gap", "database", "admin", "miniapp", "release", "full"):
               raise SystemExit("Unsupported suite")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"source_sha={sha}\nsuite={suite}\n")
