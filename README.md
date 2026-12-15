@@ -28,14 +28,17 @@
 
 后续默认使用一个经维护者审查的常驻验收工作流，避免每轮新建与删除 YAML。界面仅允许手动选择 main、完整 40 位 source SHA 和以下预设套件；不接受任意命令、仓库、路径或分支输入。业务断言仍在 workers 维护，不能用空套件、跳过或静态检查冒充通过。
 
-八个固定 suite 已全部开放，由 workers 候选内的 `tools/acceptance-plan.json` 动态生成任务矩阵；新增测试通常只需在源码仓维护，不再重新安装工作流。`trade` 的实库和领域契约仍按实际用例取证，不能视为全部订单资金矩阵。
+以下固定 suite 已开放，由 workers 候选内的 `tools/acceptance-plan.json` 动态生成任务矩阵；新增测试通常只需在源码仓维护，不再重新安装工作流。`trade` 的实库和领域契约仍按实际用例取证，不能视为全部订单资金矩阵。
 
 | suite | 范围 |
 | --- | --- |
 | full | 最终候选的全部自动化门禁，去重且检查必需覆盖 |
 | trade | 订单、交易卡片、资金、收费、收款码 |
 | chat | 消息、权限、媒体与 Redis |
-| database | 新装、历史升级、重复迁移、恢复 |
+| sc | 字符集、普通开单、平台代开单及历史升级夹具 |
+| oc-gap | 订单会话、跨会话转发及资金回归补测 |
+| database | 新装、历史与现网基线升级、重复迁移、恢复 |
+| database-current | 从固定的 3.0.13 交付 SHA 开始验证同版本覆盖或后续升级，也包含在 database 与 full |
 | admin | 后台 PHP/浏览器/runtime 检查 |
 | miniapp | 小程序静态及编译门禁（不代替真机） |
 | readiness | PHP/Go 混合依赖门禁及实际权限探针 |
@@ -43,7 +46,7 @@
 
 首次真实运行 [48350356175](https://github.com/franz-9527/workers-server/actions/runs/48350356175) 已通过；固定候选 `694631ad892f758503c7f280e7ae27ed32196d0f` 的聊天专项 [48371933517](https://github.com/franz-9527/workers-server/actions/runs/48371933517) 与 full [48375606752](https://github.com/franz-9527/workers-server/actions/runs/48375606752) 均实际成功（full 19/19 Job，含 plan）。严格清理检查已在实际 Run 中通过。新增加的任务按新候选独立验收；不把该 Run 视为真实渠道、真机或全部业务逐项通过。用户明确允许公开仓库运行，不要求私有化或额外人工审批；仍限制工作流修改权限，仅使用既有只读凭据，不扩大授权。执行候选必须是已经审查的 workers main 历史提交，拒绝不属于受信任集成历史的 SHA。公开结果仅限源 SHA、编排 SHA、运行时、固定套件标识、用例状态等脱敏证据；不得发布私有产物。取消、超时、跳过、空匹配、执行失败一律不得登记通过。
 
-当前连接工具没有直接手动 dispatch 能力。后续在 Actions → Isolated acceptance → Run workflow 选择 main、完整 source SHA 和 suite；连接工具读取 Run/Job 结果及源码修复。保留固定入口，不反复安装或删除。
+可在 Actions → Isolated acceptance → Run workflow 选择 main、完整 source SHA 和 suite，或在受信任的 main 更新 `.github/acceptance-request.json`（仅 `source_sha`、`suite` 两个字段）触发同一工作流。保留固定入口，不反复安装或删除。
 
 ## 一次测试的完整流程
 
