@@ -215,7 +215,7 @@ jobs:
           python-version: '3.13'
 
       - name: Setup PHP
-        if: ${{ matrix.php }}
+        if: ${{ matrix.php || (matrix.id == 'chat' && env.SUITE == 'chat') }}
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3.37'
@@ -225,7 +225,7 @@ jobs:
       # setup-php can silently fall back to a newer patch once the apt
       # catalog advances. Restore the exact historical acceptance CLI.
       - name: Verify and restore pinned PHP CLI
-        if: ${{ matrix.php }}
+        if: ${{ matrix.php || (matrix.id == 'chat' && env.SUITE == 'chat') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -295,6 +295,39 @@ jobs:
           php -r 'foreach(["pdo_mysql","pdo_sqlite","curl","gd","mbstring","redis"] as $name) { if (!extension_loaded($name)) { fwrite(STDERR, "Missing ".$name.PHP_EOL); exit(1); } }'
           php -v | head -n 1
 
+      - name: Check avatar fixture directly in the focused chat suite
+        if: ${{ matrix.id == 'chat' && env.SUITE == 'chat' }}
+        working-directory: source
+        shell: bash
+        env:
+          MYSQL_PORT: ${{ job.services.mysql.ports[3306] }}
+          CHAT_INTEGRATION_ADMIN_PASSWORD: ${{ matrix.mysql_password }}
+          CHAT_AUTH_TEST_INTEGRATION: '1'
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = franz-9527/workers-server
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          export CHAT_INTEGRATION_MYSQL_ADDR="127.0.0.1:$MYSQL_PORT"
+          log="$(mktemp)"
+          trap 'rm -f -- "$log"' EXIT
+          if php server/tests/chat_avatar_contract.php >"$log" 2>&1 &&
+             grep -Fxq 'Avatar lifecycle real MySQL and private file fixture passed' "$log"; then
+            echo 'avatar-private-mysql pass'
+          else
+            python3 - "$log" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+          raw = Path(sys.argv[1]).read_text(errors="replace")
+          locations = re.findall(r'\b(chat_avatar_contract|ChatAvatar|ChatAvatarImage|ChatAvatarAdministration)\.php[:(](\d{1,5})\b', raw)
+          for name, line in list(dict.fromkeys(locations))[:16]:
+              print(f"avatar-fixture-location {name}.php:{line}")
+          print("avatar-fixture-sqlstate", *dict.fromkeys(re.findall(r"SQLSTATE\[([A-Z0-9]{5})\]", raw)))
+          PY
+            echo 'avatar-private-mysql fail'
+            exit 1
+          fi
+
       - name: Execute required acceptance stages
         working-directory: source
         shell: bash
@@ -308,21 +341,6 @@ jobs:
           set -euo pipefail
 
           python3 tools/acceptance-plan.py run "$ACCEPTANCE_JOB"
-
-      - name: Report safe avatar fixture diagnostics
-        if: ${{ failure() && matrix.id == 'chat' }}
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          import re
-          log = Path(os.environ["RUNNER_TEMP"]) / "participants-2.log"
-          if log.is_file():
-              paths = re.findall(r'\b(chat_avatar_contract|ChatAvatar|ChatAvatarImage|ChatAvatarAdministration)\.php[:(](\d{1,5})\b', log.read_text(errors="replace"))
-              for name, line in list(dict.fromkeys(paths))[:16]:
-                  print(f"avatar-fixture-location {name}.php:{line}")
-          PY
 
       - name: Cleanup temporary source
         if: always()
