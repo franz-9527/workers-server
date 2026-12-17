@@ -222,6 +222,79 @@ jobs:
           extensions: mbstring,pdo_mysql,pdo_sqlite,curl,gd,redis
           coverage: none
 
+      # setup-php can silently fall back to a newer patch once the apt
+      # catalog advances. Restore the exact historical acceptance CLI.
+      - name: Verify and restore pinned PHP CLI
+        if: ${{ matrix.php }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          if [[ "$(php -r 'echo PHP_VERSION;')" != 8.3.37 ]]; then
+            test "$(dpkg --print-architecture)" = amd64
+            tmp="$(mktemp -d)"
+            trap 'rm -rf -- "$tmp"' EXIT
+            chmod 755 "$tmp"
+            cd "$tmp"
+            cat > locked.sha256 <<'PHP_LOCK'
+          38b487100cff2c8a7eeea6e161fada922b1c0e3b065eb6b8b1c2232e8458a322  libapache2-mod-php8.3_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          480d538640eac1970e82769a73e240e6fb56ab86ed21480da447603bcdcd6c73  libphp8.3-embed_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          5a0557850c7566b0d7f2677e4b1a3ddd71c9295cc02ca09a0da6ccad592b1d05  php8.3-bcmath_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          2f08e4140709b78e79842ce442063a9ee20d37cafa8f5d061e202be20ae1cba1  php8.3-bz2_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          dae0277339989712cb4abef81d219557315fe9e6bb810d05c9cfd2feefa43b15  php8.3-cgi_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          bccc46877245de68779e878ea2985a0c2e900df2aec58efda28b4a3a6612b51d  php8.3-cli_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          504dfdcb7cbd88e726c6cb014bfe9f9b795e3019cf387cf7120aa86521ec9746  php8.3-common_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          4e91bf4658a08b023aba9e1059e528766e4eb0eee56e05df935e384b9a5ed19f  php8.3-curl_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          9c4a227db1a09af109aad8fbd67c83baa834a991c906e0f77aed40b7a2a90b51  php8.3-dba_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          3c157ecc51fddea3a05a235ba39736b3eeb027be1ced3a6e04d7f29a4f7028cd  php8.3-dev_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          6764600c9b2b88c2ae5056b9c7bd24c31ebf4b091df4732ac5d301880fc8b74f  php8.3-enchant_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          3e5001cfa92653af98edcee20fdfe2bf3626407ec05016034dcdd2f869d7536b  php8.3-fpm_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          94b602e6bc88c881cd02e84da5a38a441521f267d77e638cf117d3aa05e2eca7  php8.3-gd_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          aef26a930c032056ed08cf5f4e2d4e3cce5025d0fdd874e60218d4c07d256861  php8.3-gmp_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          84ebe92a196ef32d26d055da9515ad0a08ffbbfec4570b7b416f2d9b995bcdbe  php8.3-imap_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          67b614a03dc00dde60a853671893c863fe03eba457dc1f395de476297023fc2a  php8.3-interbase_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          698a5432a87e4b182d830a7f70430473b00477cae8d744ba4d6edb7563032b9d  php8.3-intl_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          1047751df4ace67e7b58f859c588d1d4743c0ce58cb2e1dd4d8bc61b78ce450d  php8.3-ldap_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          d69e5b9f1faabb7ed538ecd7b594831a4bd0425867800840e49491c1523abc9d  php8.3-litespeed_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          ed52de9609b6f5928c51124b2c5f08902df267772ef03d7f85883bfd592cf279  php8.3-mbstring_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          c429236e46c72adec9d33a3ecdb1214a77df65afb60b3eddbec1451a97cd7912  php8.3-mysql_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          a835e7a28a5973d0f32e12c429186e8fc4fec1e51e93bf4ed07f09977bd54979  php8.3-odbc_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          96450980808b5ccb144ddfee9001ee4dfff275793046198a2442b8ef4651b503  php8.3-opcache_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          fc6ab3f143a9d5ea5824e50c461a868b3fb5a20e05dea47426ed5e4cb1785bac  php8.3-pgsql_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          1a6509a6a12dcf9b6ecd466f52a1e50fc84ecfe9d62ce916d59c3d5185dd314f  php8.3-phpdbg_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          ff5513585a8fa4f8f0b4d9cd96b5f103cdf816f7327bf1354f71fad423495c20  php8.3-pspell_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          823b0a74b129a7ecb01e9492869c5c1c43802ede8a826d42b30674d6201110c8  php8.3-readline_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          67cb7333e0502c576fdfa2f00ac52967c1475f1283992183944b2f4ed314bae5  php8.3-snmp_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          bdb1c7a1063ffe7d3c0c726826eb1b995641b535853b7c7a94a7858facea2ed6  php8.3-soap_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          217896d82357b752e37f7ae602d4ec871791a0135c25044de4c5db0c1c8f5513  php8.3-sqlite3_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          3170874d7c88f6e300b5c133cb237aec079d64a52a43ca046697badc5c29d0d2  php8.3-sybase_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          9061bb18bde028122822c0261bb711bbced29c3352e34c395d818397ce3ee7d3  php8.3-tidy_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          bb44606975a56e292eaedb510196bb78356b311a7873a86049b2fb3ccacccd69  php8.3-xml_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          cf7fd360d24c7aa0da22b24b0b5d654bf25e824d756e6987d5dae0eb70d8b02c  php8.3-xsl_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_all.deb
+          bb62a8688cad7e4c605cbbadfe2d3ffeac83ac8d3cc950d59d22bfb5ca275558  php8.3-zip_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_amd64.deb
+          878dde82ce99e1f3a1a3160e1109f0cdff9b93fdddfbac03aaf98feca27cb906  php8.3_8.3.37-2+ubuntu24.04.1+deb.sury.org+1_all.deb
+          PHP_LOCK
+            dpkg-query -W -f='${db:Status-Abbrev}\t${source:Package}\t${Package}\n' |
+              awk '$1 == "ii" && $2 == "php8.3" { print $3 }' > installed
+            grep -Fxq php8.3-cli installed
+            packages=()
+            while IFS= read -r pkg; do
+              record="$(awk -v prefix="${pkg}_" 'index($2, prefix) == 1 { print }' locked.sha256)"
+              test "$(printf '%s\n' "$record" | wc -l)" = 1
+              read -r digest file <<< "$record"
+              [[ "$digest" =~ ^[a-f0-9]{64}$ && "$file" =~ ^[a-zA-Z0-9.+_-]+\.deb$ ]]
+              curl -fsS --proto '=https' --retry 3 --max-time 90 -o "$file" \
+                "https://ppa.launchpadcontent.net/ondrej/php/ubuntu/pool/main/p/php8.3/$file"
+              printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
+              packages+=("./$file")
+            done < installed
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --no-install-recommends "${packages[@]}"
+          fi
+          test "$(php -r 'echo PHP_VERSION;')" = 8.3.37
+          test "$(sudo php -r 'echo PHP_VERSION;')" = 8.3.37
+          php -r 'foreach(["pdo_mysql","pdo_sqlite","curl","gd","mbstring","redis"] as $name) { if (!extension_loaded($name)) { fwrite(STDERR, "Missing ".$name.PHP_EOL); exit(1); } }'
+          php -v | head -n 1
+
       - name: Execute required acceptance stages
         working-directory: source
         shell: bash
