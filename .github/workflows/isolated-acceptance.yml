@@ -309,6 +309,21 @@ jobs:
 
           python3 tools/acceptance-plan.py run "$ACCEPTANCE_JOB"
 
+      - name: Report safe avatar fixture diagnostics
+        if: ${{ failure() && matrix.id == 'chat' }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          log = Path(os.environ["RUNNER_TEMP"]) / "participants-2.log"
+          if log.is_file():
+              paths = re.findall(r'\b(chat_avatar_contract|ChatAvatar|ChatAvatarImage|ChatAvatarAdministration)\.php[:(](\d{1,5})\b', log.read_text(errors="replace"))
+              for name, line in list(dict.fromkeys(paths))[:16]:
+                  print(f"avatar-fixture-location {name}.php:{line}")
+          PY
+
       - name: Cleanup temporary source
         if: always()
         shell: bash
