@@ -1,0 +1,72 @@
+name: Avatar CentOS 7 runtime
+run-name: Avatar compatible runtime - ${{ inputs.source_sha || github.sha }}
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/avatar-runtime.yml'
+      - 'tools/build-avatar-runtime.sh'
+      - 'tools/verify-avatar-runtime.sh'
+      - 'tools/verify-avatar-runtime.py'
+      - 'tools/avatar-runtime-requirements.lock'
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Workers source commit
+        required: true
+        type: string
+        default: '993674ada1a8a1770e9fc38860fa03d07c739eb6'
+permissions:
+  contents: read
+concurrency:
+  group: avatar-runtime-centos7
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha || '993674ada1a8a1770e9fc38860fa03d07c739eb6' }}
+      IMAGE: quay.io/pypa/manylinux2014_x86_64@sha256:87d00d62fe5a878c2ac82a1b6dd025b930ff665db6204298eff11f5d13cd0c35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: infrastructure
+          persist-credentials: false
+      - name: Validate isolation and source request
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = franz-9527/workers-server
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+          path: source
+      - name: Build locked compatible wheelhouse and pack
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p work/fonts
+          docker pull "$IMAGE"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-dejavu-core
+          cp /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc work/fonts/
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf work/fonts/
+          docker run --rm -v "$PWD/infrastructure:/infra:ro" -v "$PWD/source:/source:ro" -v "$PWD/work:/work" "$IMAGE" bash /infra/tools/build-avatar-runtime.sh
+      - name: Prove offline inference in a fresh CentOS 7 baseline container
+        run: |
+          set -euo pipefail
+          docker run --rm --network none -v "$PWD/infrastructure:/infra:ro" -v "$PWD/source:/source:ro" -v "$PWD/work:/work" "$IMAGE" bash /infra/tools/verify-avatar-runtime.sh
+          printf '%s\n' "$SOURCE_SHA" > work/out/SOURCE-COMMIT.txt
+          (cd work/out && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avatar-runtime-centos7
+          path: work/out/
+          if-no-files-found: error
+          retention-days: 14
