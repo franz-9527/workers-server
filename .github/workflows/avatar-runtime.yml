@@ -54,10 +54,20 @@ jobs:
           mkdir -p work/fonts
           docker pull "$IMAGE"
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-dejavu-core python3-pil python3-qrcode
           cp /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc work/fonts/
           cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf work/fonts/
+          /usr/bin/python3 infrastructure/tools/verify-avatar-runtime.py generate "$PWD/work"
           docker run --rm -v "$PWD/infrastructure:/infra:ro" -v "$PWD/source:/source:ro" -v "$PWD/work:/work" "$IMAGE" bash /infra/tools/build-avatar-runtime.sh
+          printf '%s\n' "$SOURCE_SHA" > work/out/SOURCE-COMMIT.txt
+          (cd work/out && sha256sum -c SHA256SUMS.txt)
+      - name: Preserve compiled candidate before inference
+        uses: actions/upload-artifact@v4
+        with:
+          name: avatar-runtime-UNVERIFIED
+          path: work/out/
+          if-no-files-found: error
+          retention-days: 14
       - name: Prove offline inference in a fresh CentOS 7 baseline container
         run: |
           set -euo pipefail
