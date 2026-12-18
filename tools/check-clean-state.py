@@ -38,6 +38,8 @@ acceptance = ".github/workflows/isolated-acceptance.yml"
 request = ".github/acceptance-request.json"
 avatar_build = {
     ".github/workflows/avatar-runtime.yml",
+    ".github/workflows/chat-ocr-runtime.yml",
+    "tools/verify-chat-ocr-runtime.py",
     "tools/build-avatar-runtime.sh",
     "tools/verify-avatar-runtime.sh",
     "tools/verify-avatar-runtime.py",

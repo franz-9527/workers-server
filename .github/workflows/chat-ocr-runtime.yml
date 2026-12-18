@@ -1,0 +1,95 @@
+name: Chat OCR runtime verification
+run-name: Chat OCR on compatible runtime ${{ github.event.workflow_run.id || inputs.avatar_run }}
+on:
+  workflow_run:
+    workflows: ["Avatar CentOS 7 runtime"]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      avatar_run:
+        description: Verified avatar artifact run ID
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: chat-ocr-runtime
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SOURCE_SHA: 5fd9e887f87e8704d58cccaa6bd38b89b49d0e0c
+      AVATAR_RUN: ${{ github.event.workflow_run.id || inputs.avatar_run }}
+      IMAGE: quay.io/pypa/manylinux2014_x86_64@sha256:87d00d62fe5a878c2ac82a1b6dd025b930ff665db6204298eff11f5d13cd0c35
+    steps:
+      - name: Verify isolation and artifact run
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = franz-9527/workers-server
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          [[ "$AVATAR_RUN" =~ ^[0-9]+$ ]]
+      - uses: actions/checkout@v4
+        with:
+          path: infrastructure
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: franz-9527/workers
+          token: ${{ secrets.WORKERS_READ_TOKEN }}
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+          path: source
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.AVATAR_RUN }}
+          name: avatar-runtime-centos7
+          path: avatar
+      - name: Prepare pinned recognition assets and synthetic images
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test -s avatar/INFERENCE-VERIFIED.txt
+          test "$(cat avatar/SOURCE-COMMIT.txt)" = 993674ada1a8a1770e9fc38860fa03d07c739eb6
+          (cd avatar && sha256sum -c SHA256SUMS.txt)
+          python3 source/chat/deploy/avatar-text-runtime.py verify avatar/avatar-text-runtime.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-pil python3-yaml fonts-noto-cjk fonts-dejavu-core
+          mkdir -p work/out work/fixtures work/recognition
+          model=https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/ed152b8b495f84de93cda5709d768548a9127622
+          curl -fsSL --retry 3 --max-time 120 "$model/inference.onnx" -o work/recognition/recognition.onnx
+          curl -fsSL --retry 3 --max-time 60 "$model/inference.yml" -o work/recognition/inference.yml
+          echo 'da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092  work/recognition/recognition.onnx' | sha256sum -c -
+          echo '5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e  work/recognition/inference.yml' | sha256sum -c -
+          /usr/bin/python3 infrastructure/tools/verify-chat-ocr-runtime.py prepare "$PWD/work" "$PWD/avatar/avatar-text-runtime.zip"
+          python3 source/chat/deploy/avatar-text-runtime.py verify work/out/avatar-text-runtime.zip
+      - name: Fresh offline CentOS 7 actual OCR and avatar self-check
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE"
+          docker run --rm --network none -v "$PWD/infrastructure:/infra:ro" -v "$PWD/source:/source:ro" -v "$PWD/work:/work" "$IMAGE" bash -euc '
+            test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
+            export PATH="/opt/python/cp313-cp313/bin:$PATH" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+            mkdir -p /work/check/chat/helpers/images /work/check/chat/bin/current
+            cp /source/chat/helpers/images/inspect.py /work/check/chat/helpers/images/inspect.py
+            python -m venv /work/check/venv
+            py=/work/check/venv/bin/python
+            "$py" -m pip install --no-index --find-links=/source/chat/wheels313 --require-hashes -r /source/chat/wheels313/requirements.lock
+            "$py" -I -S /source/chat/deploy/avatar-text-runtime.py install /work/out/avatar-text-runtime.zip /work/check/chat/bin/current
+            "$py" /work/check/chat/helpers/images/inspect.py avatar-text-preflight /work/check/chat/bin/current/avatar-text | "$py" -c "import json,sys; assert json.load(sys.stdin)[\"avatar_text\"] is True"
+            "$py" /infra/tools/verify-chat-ocr-runtime.py verify /work
+          '
+          printf '%s\n' "$SOURCE_SHA" > work/out/SOURCE-COMMIT.txt
+          printf '%s\n' "$AVATAR_RUN" > work/out/AVATAR-BUILD-RUN.txt
+          (cd work/out && sha256sum avatar-text-runtime.zip > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chat-ocr-runtime-centos7
+          path: work/out/
+          if-no-files-found: error
+          retention-days: 14
