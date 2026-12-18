@@ -33,6 +33,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: acceptance-${{ inputs.suite || 'request' }}-${{ inputs.source_sha || github.sha }}
@@ -215,7 +216,7 @@ jobs:
           python-version: '3.13'
 
       - name: Setup PHP
-        if: ${{ matrix.php || (matrix.id == 'chat' && env.SUITE == 'chat') }}
+        if: ${{ matrix.php || matrix.id == 'chat' }}
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3.37'
@@ -225,7 +226,7 @@ jobs:
       # setup-php can silently fall back to a newer patch once the apt
       # catalog advances. Restore the exact historical acceptance CLI.
       - name: Verify and restore pinned PHP CLI
-        if: ${{ matrix.php || (matrix.id == 'chat' && env.SUITE == 'chat') }}
+        if: ${{ matrix.php || matrix.id == 'chat' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -296,7 +297,7 @@ jobs:
           php -v | head -n 1
 
       - name: Check avatar fixture directly in the focused chat suite
-        if: ${{ matrix.id == 'chat' && env.SUITE == 'chat' }}
+        if: ${{ matrix.id == 'chat' }}
         working-directory: source
         shell: bash
         env:
@@ -328,6 +329,27 @@ jobs:
             exit 1
           fi
 
+      - name: Download verified CentOS 7 runtime for release packaging
+        if: ${{ matrix.id == 'release' }}
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '50223896637'
+          name: chat-ocr-runtime-centos7
+          path: verified-runtime
+
+      - name: Pin the previously verified exact runtime archive
+        if: ${{ matrix.id == 'release' }}
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test -s ../verified-runtime/OCR-VERIFIED.json
+          python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["status"]=="PASS" and r["images"]==9 and r["recognized"]==8' ../verified-runtime/OCR-VERIFIED.json
+          (cd ../verified-runtime && sha256sum --strict -c SHA256SUMS.txt)
+          digest="$(git show HEAD:chat/helpers/images/avatar-text-runtime.sha256)"
+          printf '%s  %s\n' "$digest" "$GITHUB_WORKSPACE/verified-runtime/avatar-text-runtime.zip" | sha256sum --strict -c -
+          printf 'CHAT_AVATAR_RUNTIME_ARCHIVE=%s\n' "$GITHUB_WORKSPACE/verified-runtime/avatar-text-runtime.zip" >> "$GITHUB_ENV"
+
       - name: Execute required acceptance stages
         working-directory: source
         shell: bash
@@ -341,6 +363,46 @@ jobs:
           set -euo pipefail
 
           python3 tools/acceptance-plan.py run "$ACCEPTANCE_JOB"
+
+      - name: Package actual same-version 3.0.13 joint upgrade
+        if: ${{ matrix.id == 'release' }}
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          base_commit=76404be422d37280981e90a07c7d1756aa19d598
+          git merge-base --is-ancestor "$base_commit" HEAD
+          git branch candidate-base/3.0.13 "$base_commit"
+          test "$(git show HEAD:server/VERSION)" = 3.0.13
+          dist="$RUNNER_TEMP/current-release"
+          PACKAGE_INCLUDE_MINI=0 bash tools/package-release.sh candidate-base/3.0.13 "$dist"
+          bash chat/deploy/pack-production.sh "$dist"
+          server=workers-server-upgrade-3.0.13-to-3.0.13.zip
+          go="workers-chat-go-linux-amd64-${SOURCE_SHA:0:12}.zip"
+          bundle="workers-upgrade-3.0.13-to-3.0.13-${SOURCE_SHA:0:8}-bundle.zip"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          cp "$dist/$server" "$dist/$go" "$dist/RELEASE-VERSIONS.txt" "$stage/"
+          for f in upgrade.sh bundle-upgrade-agent.py web-upgrade-dispatch.py; do git show "HEAD:chat/deploy/$f" > "$stage/$f"; done
+          git show HEAD:server/UPGRADE.md > "$stage/UPGRADE.md"
+          test "$(unzip -p "$stage/$server" SOURCE-COMMIT.txt)" = "$SOURCE_SHA"
+          test "$(unzip -p "$stage/$go" SOURCE-COMMIT.txt)" = "$SOURCE_SHA"
+          test "$(unzip -p "$stage/$server" VERSION)" = "$(unzip -p "$stage/$go" PHP-VERSION)"
+          (cd "$stage" && sha256sum "$server" "$go" RELEASE-VERSIONS.txt upgrade.sh bundle-upgrade-agent.py web-upgrade-dispatch.py UPGRADE.md > SHA256SUMS.txt && sha256sum --strict -c SHA256SUMS.txt && zip -q "$dist/$bundle" "$server" "$go" RELEASE-VERSIONS.txt upgrade.sh bundle-upgrade-agent.py web-upgrade-dispatch.py UPGRADE.md SHA256SUMS.txt)
+          python3 chat/deploy/bundle-upgrade-agent.py --validate-package "$dist/$bundle"
+          (cd "$dist" && sha256sum "$server" "$go" "$bundle" RELEASE-VERSIONS.txt > SHA256SUMS.txt && sha256sum --strict -c SHA256SUMS.txt)
+          for f in "$dist"/*.zip; do unzip -t "$f" >/dev/null; done
+          echo "Verified 3.0.13 -> 3.0.13 joint upgrade"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ matrix.id == 'release' }}
+        with:
+          name: verified-3.0.13-joint-upgrade
+          path: ${{ runner.temp }}/current-release/
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Cleanup temporary source
         if: always()
