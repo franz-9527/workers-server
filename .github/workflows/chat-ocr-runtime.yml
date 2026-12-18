@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      SOURCE_SHA: 5fd9e887f87e8704d58cccaa6bd38b89b49d0e0c
+      SOURCE_SHA: 19c7bc6122c1e02c3f2a537d26f188864f99569f
       AVATAR_RUN: ${{ github.event.workflow_run.id || inputs.avatar_run }}
       IMAGE: quay.io/pypa/manylinux2014_x86_64@sha256:87d00d62fe5a878c2ac82a1b6dd025b930ff665db6204298eff11f5d13cd0c35
     steps:
