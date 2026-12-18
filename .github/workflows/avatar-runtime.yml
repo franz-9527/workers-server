@@ -51,13 +51,14 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
-          mkdir -p work/fonts
+          mkdir -p work/fonts work/out
           docker pull "$IMAGE"
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-dejavu-core python3-pil python3-qrcode
           cp /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc work/fonts/
           cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf work/fonts/
           /usr/bin/python3 infrastructure/tools/verify-avatar-runtime.py generate "$PWD/work"
+          # Keep the output directory owned by the host runner, as the container runs as root.
           docker run --rm -v "$PWD/infrastructure:/infra:ro" -v "$PWD/source:/source:ro" -v "$PWD/work:/work" "$IMAGE" bash /infra/tools/build-avatar-runtime.sh
           printf '%s\n' "$SOURCE_SHA" > work/out/SOURCE-COMMIT.txt
           (cd work/out && sha256sum -c SHA256SUMS.txt)
