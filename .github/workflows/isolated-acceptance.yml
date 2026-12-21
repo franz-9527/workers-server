@@ -364,7 +364,7 @@ jobs:
 
           python3 tools/acceptance-plan.py run "$ACCEPTANCE_JOB"
 
-      - name: Package actual same-version 3.0.13 joint upgrade
+      - name: Package actual joint upgrade from the supported 3.0.13 baseline
         if: ${{ matrix.id == 'release' }}
         working-directory: source
         shell: bash
@@ -375,13 +375,17 @@ jobs:
           base_commit=76404be422d37280981e90a07c7d1756aa19d598
           git merge-base --is-ancestor "$base_commit" HEAD
           git branch candidate-base/3.0.13 "$base_commit"
-          test "$(git show HEAD:server/VERSION)" = 3.0.13
+          base_version="$(git show candidate-base/3.0.13:server/VERSION | tr -d '\r\n ')"
+          target_version="$(git show HEAD:server/VERSION | tr -d '\r\n ')"
+          test "$base_version" = 3.0.13
+          [[ "$target_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf '%s\n' "$base_version" "$target_version" | sort -V -C
           dist="$RUNNER_TEMP/current-release"
           PACKAGE_INCLUDE_MINI=0 bash tools/package-release.sh candidate-base/3.0.13 "$dist"
           bash chat/deploy/pack-production.sh "$dist"
-          server=workers-server-upgrade-3.0.13-to-3.0.13.zip
+          server="workers-server-upgrade-${base_version}-to-${target_version}.zip"
           go="workers-chat-go-linux-amd64-${SOURCE_SHA:0:12}.zip"
-          bundle="workers-upgrade-3.0.13-to-3.0.13-${SOURCE_SHA:0:8}-bundle.zip"
+          bundle="workers-upgrade-${base_version}-to-${target_version}-${SOURCE_SHA:0:8}-bundle.zip"
           stage="$(mktemp -d)"
           trap 'rm -rf "$stage"' EXIT
           cp "$dist/$server" "$dist/$go" "$dist/RELEASE-VERSIONS.txt" "$stage/"
@@ -394,7 +398,7 @@ jobs:
           python3 chat/deploy/bundle-upgrade-agent.py --validate-package "$dist/$bundle"
           (cd "$dist" && sha256sum "$server" "$go" "$bundle" RELEASE-VERSIONS.txt > SHA256SUMS.txt && sha256sum --strict -c SHA256SUMS.txt)
           for f in "$dist"/*.zip; do unzip -t "$f" >/dev/null; done
-          echo "Verified 3.0.13 -> 3.0.13 joint upgrade"
+          echo "Verified $base_version -> $target_version joint upgrade"
 
       - uses: actions/upload-artifact@v4
         if: ${{ matrix.id == 'release' }}
