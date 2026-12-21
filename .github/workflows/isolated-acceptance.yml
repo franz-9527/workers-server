@@ -400,8 +400,9 @@ jobs:
           for f in "$dist"/*.zip; do unzip -t "$f" >/dev/null; done
           echo "Verified $base_version -> $target_version joint upgrade"
 
+      # Public CI validates in the runner only; executable artifacts contain private Workers source.
       - uses: actions/upload-artifact@v4
-        if: ${{ matrix.id == 'release' }}
+        if: ${{ matrix.id == 'release' && github.event.repository.private == true }}
         with:
           name: verified-3.0.13-joint-upgrade
           path: ${{ runner.temp }}/current-release/
