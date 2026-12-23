@@ -329,14 +329,28 @@ jobs:
             exit 1
           fi
 
-      - name: Download verified CentOS 7 runtime for release packaging
+      # Private release input survives Actions artifact expiration; do not publish its contents.
+      - name: Download pinned private CentOS 7 runtime for release packaging
         if: ${{ matrix.id == 'release' }}
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: '50223896637'
-          name: chat-ocr-runtime-centos7
-          path: verified-runtime
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.WORKERS_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          stage="$(mktemp -d "$RUNNER_TEMP/verified-ocr.XXXXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          gh release download runtime-ocr-centos7-b1b861e0 --repo github.com/franz-9527/workers \
+            --pattern 'verified-ocr-runtime-centos7-run-50223896637.zip' --output "$stage/runtime.zip"
+          unset GH_TOKEN
+          (cd "$stage" && printf '%s  runtime.zip\n' 82b3a0beec5e1497055ef6bdb122a492efcb83fa76cbcfa2c40ff3225ded9fa7 | sha256sum --strict -c -)
+          mkdir "$stage/files"
+          for name in avatar-text-runtime.zip OCR-VERIFIED.json SHA256SUMS.txt; do
+            unzip -p "$stage/runtime.zip" "$name" > "$stage/files/$name"
+            test -s "$stage/files/$name"
+          done
+          mkdir "$GITHUB_WORKSPACE/verified-runtime"
+          cp -- "$stage/files/"* "$GITHUB_WORKSPACE/verified-runtime/"
 
       - name: Pin the previously verified exact runtime archive
         if: ${{ matrix.id == 'release' }}
