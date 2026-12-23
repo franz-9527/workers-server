@@ -1,16 +1,13 @@
 name: Actions housekeeping
 
 on:
-  schedule:
-    - cron: '41 3 * * 0'
   workflow_dispatch:
   push:
     branches: [main]
     paths: ['.github/workflows/actions-housekeeping.yml']
 
-permissions:
-  contents: read
-  actions: write
+# No scheduled age-based cleanup. GitHub's own retention policies are independent.
+permissions: {}
 
 concurrency:
   group: actions-housekeeping
@@ -18,64 +15,64 @@ concurrency:
 
 jobs:
   cleanup:
+    if: github.repository == 'franz-9527/workers-server' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: write
     steps:
-      - name: Delete expired Actions records
-        uses: actions/github-script@v7
+      - name: Verify and remove only the fourteen approved release test artifacts
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
-            const scope = { owner: context.repo.owner, repo: context.repo.repo };
-            const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
-            const limit = 100;
-            const currentRun = String(context.runId);
-            // Collect before deleting so pagination does not skip shifted records.
-            const runs = [];
-            for await (const { data } of github.paginate.iterator(
-              github.rest.actions.listWorkflowRunsForRepo,
-              { ...scope, per_page: 100 }
-            )) {
-              for (const run of data) {
-                if (String(run.id) !== currentRun && run.status === 'completed' &&
-                    Date.parse(run.updated_at) < cutoff) runs.push(run.id);
-                if (runs.length >= limit) break;
+            const owner = 'franz-9527', repo = 'workers-server', repositoryId = 1468918518;
+            const expectedName = 'verified-3.0.13-joint-upgrade';
+            if (context.repo.owner !== owner || context.repo.repo !== repo ||
+                context.payload.repository?.id !== repositoryId || context.ref !== 'refs/heads/main' ||
+                !['push', 'workflow_dispatch'].includes(context.eventName)) throw new Error('Unexpected scope');
+            // Fixed owner-approved pairs: artifact ID, original workflow run ID. Never enumerate deletion candidates.
+            const approved = [
+              [17453524908, 50840117715],
+              [17264336909, 50380574679],
+              [17264076945, 50380885250],
+              [17255151038, 50359263362],
+              [17239336494, 50324717523],
+              [17238516667, 50323418371],
+              [17238466687, 50322388230],
+              [17224462385, 50291154394],
+              [17222310719, 50285336522],
+              [17222170586, 50285638235],
+              [17211331327, 50261763751],
+              [17211160429, 50260315985],
+              [17204447972, 50247501869],
+              [17196281292, 50226766236],
+            ];
+            if (approved.length !== 14 || new Set(approved.map(([id]) => id)).size !== 14) throw new Error('Invalid allowlist');
+            const params = id => ({owner, repo, artifact_id: id});
+            async function present(id, run) {
+              let response;
+              try { response = await github.rest.actions.getArtifact(params(id)); }
+              catch (err) { if (err.status === 404) return false; throw err; }
+              const a = response.data;
+              if (response.status !== 200 || a?.id !== id || a.name !== expectedName ||
+                  a.workflow_run?.id !== run || a.workflow_run.repository_id !== repositoryId) {
+                throw new Error('Refused unexpected metadata for artifact ' + id);
               }
-              if (runs.length >= limit) break;
+              return true;
             }
-            const artifacts = [];
-            for await (const { data } of github.paginate.iterator(
-              github.rest.actions.listArtifactsForRepo,
-              { ...scope, per_page: 100 }
-            )) {
-              for (const artifact of data) {
-                if (Date.parse(artifact.created_at) < cutoff) artifacts.push(artifact.id);
-                if (artifacts.length >= limit) break;
-              }
-              if (artifacts.length >= limit) break;
-            }
-            let removedArtifacts = 0, removedRuns = 0, failed = 0;
-            async function remove(operation, params) {
+            // Preflight the ENTIRE manifest before the first write. API errors are not absence.
+            const targets = [];
+            for (const pair of approved) if (await present(...pair)) targets.push(pair);
+            let deleted = 0;
+            for (const [id, run] of targets) {
               try {
-                await operation({ ...scope, ...params });
-                return true;
-              } catch (error) {
-                if (error.status === 404) return false;
-                failed++;
-                core.warning(`Cleanup failed (${error.status ?? 'unknown'}): ${JSON.stringify(params)}`);
-                return false;
-              }
+                const response = await github.rest.actions.deleteArtifact(params(id));
+                if (response.status !== 204) throw new Error('Unexpected delete status for artifact ' + id);
+                core.info('Deleted artifact ' + id + ' (run ' + run + ')');
+                deleted++;
+              } catch (err) { if (err.status !== 404) throw err; }
             }
-            for (const id of artifacts) {
-              if (await remove(github.rest.actions.deleteArtifact, { artifact_id: id })) removedArtifacts++;
+            for (const pair of approved) {
+              if (await present(...pair)) throw new Error('Artifact is still visible: ' + pair[0]);
             }
-            for (const id of runs) {
-              if (await remove(github.rest.actions.deleteWorkflowRun, { run_id: id })) removedRuns++;
-            }
-            await core.summary.addHeading('Actions housekeeping').addTable([
-              [{ data: 'Item', header: true }, { data: 'Count', header: true }],
-              ['Deleted artifacts', String(removedArtifacts)],
-              ['Deleted completed runs', String(removedRuns)],
-              ['Errors', String(failed)],
-              ['Maximum per kind', String(limit)]
-            ]).write();
-            if (failed) core.setFailed('Some Actions records could not be deleted; inspect warnings.');
+            core.info('Verified 14 authorized IDs absent; deleted this run: ' + deleted + '. No workflow runs were targeted.');
